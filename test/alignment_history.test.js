@@ -125,3 +125,67 @@ test('mapeia títulos por nomes e distingue colunas repetidas pelo grupo', () =>
   const onlyStationary = mapHeaders([['Máquina Estacionária'], ['Maker']]);
   assert.deepEqual(onlyStationary.cols, {stationary_maker:0, groupName:20});
 });
+
+test('suporta abas sem coluna Equipment / Tag usando Equipment Class e Grupo - Whatsapp', async () => {
+  const rows = [
+    ['Drive Machine', '', '', '', 'Historico de alinhamento', '', '', '', '', '', '', '', '', 'Coupling', 'Maquina Estacionária', '', '', 'Reference'],
+    ['Vessel', 'Equipment Class', 'Maker', 'Model', 'Data', 'Motivação', 'Executor', 'Método', 'Axial Vertical', 'Axial Horizontal', 'Radial Vertical', 'Radial Horizontal', 'Coupling GAP', 'Maker/Model', 'Equipment Class', 'Maker', 'Model', 'Document', 'Comments', 'Grupo - Whatsapp']
+  ];
+  const colIndex = letters => [...letters].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1;
+  const sheets = {
+    spreadsheets: {
+      get: async () => ({ data: { sheets: [{ properties: { title: 'MCP - SHAFT' } }] } }),
+      values: {
+        get: async () => ({ data: { values: rows.map(r => [...r]) } }),
+        append: async ({ requestBody }) => {
+          rows.push([...requestBody.values[0]]);
+          return { data: { updates: { updatedRange: `'MCP - SHAFT'!A${rows.length}:T${rows.length}` } } };
+        },
+        batchUpdate: async ({ requestBody }) => {
+          for (const item of requestBody.data) {
+            const match = item.range.match(/!([A-Z]+)(\d+)$/);
+            const r = Number(match[2]) - 1;
+            const c = colIndex(match[1]);
+            while (rows[r].length <= c) rows[r].push('');
+            rows[r][c] = item.values[0][0];
+          }
+          return { data: {} };
+        }
+      }
+    }
+  };
+  const schema = await require('../alignment_history').getRecordSchema(sheets, 'sheet', 'MCP - SHAFT');
+  assert.ok(schema.some(col => col.mappedAs.includes('class')));
+  assert.ok(schema.some(col => col.mappedAs.includes('groupName') && col.title === 'Grupo - Whatsapp'));
+
+  const data = {
+    vessel: 'Joe Griffin',
+    equipment: 'MCP Bombordo',
+    class: 'Propulsion Engine No.1',
+    maker: 'CATERPILLAR INC.',
+    model: 'C280_8',
+    date: '25/11/2026',
+    groupName: 'Grupo Alinhamento'
+  };
+  const first = await resolveRecordTarget(sheets, 'sheet', data, 'sess-1', 'MCP - SHAFT');
+  assert.equal(first.status, 'ready');
+  assert.equal(first.groupColumnAvailable, true);
+  assert.equal(first.target.row, null);
+
+  const appended = await recordHistory(sheets, 'sheet', data, 'sess-1', { target: first.target, confirmationId: 'c1' });
+  assert.equal(appended.status, 'appended');
+  assert.equal(appended.row, 3);
+  assert.equal(rows[2][0], 'Joe Griffin');
+  assert.equal(rows[2][1], 'Propulsion Engine No.1');
+  assert.equal(rows[2][2], 'CATERPILLAR INC.');
+  assert.equal(rows[2][3], 'C280_8');
+  assert.equal(rows[2][19], 'Grupo Alinhamento');
+
+  const second = await resolveRecordTarget(sheets, 'sheet', { ...data, executor: 'Navship' }, 'sess-1', 'MCP - SHAFT');
+  assert.equal(second.status, 'ready');
+  assert.equal(second.target.row, 3);
+  const updated = await recordHistory(sheets, 'sheet', { ...data, executor: 'Navship' }, 'sess-1', { target: second.target, confirmationId: 'c2' });
+  assert.equal(updated.status, 'updated');
+  assert.equal(updated.row, 3);
+  assert.equal(rows[2][6], 'Navship');
+});

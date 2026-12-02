@@ -74,17 +74,21 @@ function mapHeaders(rows) {
       if (stationary.length === 1) cols[key] = stationary[0];
     }
   }
-  // U is reserved for the WhatsApp group only if its header is empty or explicitly identifies it.
-  if ((!normalize(headers[20]) || normalize(headers[20]) === 'nome do grupo whatsapp') &&
-      !Object.values(cols).includes(20)) cols.groupName = 20;
+  // Reserve the explicit WhatsApp group column if present; otherwise use column U when empty.
+  const groupAliases = new Set(['nome do grupo whatsapp', 'grupo - whatsapp', 'grupo whatsapp', 'grupo do whatsapp']);
+  const groupMatches = headers.map((h, i) => groupAliases.has(normalize(h)) && !Object.values(cols).includes(i) ? i : -1).filter(i => i >= 0);
+  if (groupMatches.length === 1) cols.groupName = groupMatches[0];
+  else if (!normalize(headers[20]) && !Object.values(cols).includes(20)) cols.groupName = 20;
   return { groups, headers, cols };
 }
+
+const equipmentColumn = cols => cols.equipment ?? cols.class;
 
 async function getRecordSchema(sheets, spreadsheetId, tabTitle) {
   for (const title of tabTitle === undefined ? await listTabs(sheets, spreadsheetId) : [tabTitle]) {
     const {data} = await readRange(sheets, spreadsheetId, quoteTab(title) + '!A1:ZZ2');
     const {groups, headers, cols} = mapHeaders(data.values || []);
-    if (['vessel','equipment','comments'].every(key => cols[key] !== undefined)) return describeColumns(groups, headers, cols);
+    if (cols.vessel !== undefined && equipmentColumn(cols) !== undefined && cols.comments !== undefined) return describeColumns(groups, headers, cols);
   }
   throw new Error('Cabeçalhos necessários da planilha ausentes ou ambíguos');
 }
@@ -128,7 +132,7 @@ async function readHistory(sheets, spreadsheetId, tabTitle, unformatted = false)
   const rows = data.values || [];
   const schema = mapHeaders(rows);
   const { cols } = schema;
-  if (['vessel', 'equipment', 'comments'].some(key => cols[key] === undefined)) {
+  if (cols.vessel === undefined || equipmentColumn(cols) === undefined || cols.comments === undefined) {
     throw new Error('Cabeçalhos necessários ausentes ou ambíguos');
   }
   return { rows, ...schema };
@@ -136,9 +140,11 @@ async function readHistory(sheets, spreadsheetId, tabTitle, unformatted = false)
 
 function selectRecordTarget(history, data, sessionId, tabTitle) {
   const { rows, cols, headers, groups } = history;
+  const eqCol = equipmentColumn(cols);
+  const rawEquipment = cols.equipment !== undefined ? data.equipment : (isKnown(data.class) ? data.class : data.equipment);
   const vessel = normalize(data.vessel);
-  const equipment = equipmentIdentity(data.equipment);
-  if (!isKnown(data.vessel) || !isKnown(data.equipment) || !equipment) return { status: 'identity_missing' };
+  const equipment = equipmentIdentity(rawEquipment);
+  if (!isKnown(data.vessel) || !isKnown(rawEquipment) || !equipment) return { status: 'identity_missing' };
   const candidates = [];
   const sessions = [];
   const unidentified = [];
@@ -146,8 +152,8 @@ function selectRecordTarget(history, data, sessionId, tabTitle) {
     const row = rows[index];
     const parts = markerParts(row[cols.comments]);
     if (normalize(row[cols.vessel]) === vessel) {
-      if (equipmentIdentity(row[cols.equipment]) === equipment) candidates.push(index);
-      if (!isKnown(row[cols.equipment])) unidentified.push(index);
+      if (equipmentIdentity(row[eqCol]) === equipment) candidates.push(index);
+      if (!isKnown(row[eqCol])) unidentified.push(index);
     }
     if (parts.includes(`session:${sessionId}`)) sessions.push(index);
   }
@@ -198,7 +204,7 @@ async function resolveRecordTarget(sheets, spreadsheetId, data, sessionId, tabTi
   const schema = describeColumns(history.groups, history.headers, history.cols);
   const selected = selectRecordTarget(history, data, sessionId, tabTitle);
   if (selected.target) selected.target.tabTitle = tabTitle;
-  return { ...selected, schema, groupColumnAvailable: history.cols.groupName === 20 };
+  return { ...selected, schema, groupColumnAvailable: history.cols.groupName !== undefined };
 }
 
 async function recordHistory(sheets, spreadsheetId, data, sessionId, { target, confirmationId } = {}) {
@@ -231,7 +237,9 @@ async function recordHistory(sheets, spreadsheetId, data, sessionId, { target, c
   }
   if (row === null) commentParts.push(`recorded_at:${new Date().toISOString()}`);
   const values = Object.entries(cols).flatMap(([key, column]) => {
-    const value = key === 'comments' ? commentParts.join(' | ') : data[key];
+    const value = key === 'comments'
+      ? commentParts.join(' | ')
+      : (key === 'class' && cols.equipment === undefined && !isKnown(data.class) ? data.equipment : data[key]);
     if (key === 'groupName' && !isKnown(value)) return [];
     if (key === 'groupName' && isKnown(current.groupName)) return [];
     if (row === null) {

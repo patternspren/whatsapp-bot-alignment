@@ -114,7 +114,9 @@ let alignmentConfigLoadedAt = 0;
 let getAlignmentConfig = async () => ({});
 const CONFIG_TTL_MS = 30 * 60 * 1000;
 const groupTitleCache = new Map();
-const {createConfirmations, parseCorrection, isApproval} = require('./confirmations');
+const { createConfirmations, parseCorrection, isApproval } = require('./confirmations');
+const { enrichFromConfig: rawEnrichFromConfig } = require('./alignment_config');
+const defaultEnrichFromConfig = typeof rawEnrichFromConfig === 'function' ? rawEnrichFromConfig : (data => data);
 const history = require('./alignment_history');
 const notificationStates = new Set();
 const confirmations = createConfirmations(path.join(__dirname, 'alignment-confirmations.json'));
@@ -417,7 +419,7 @@ async function publishReview(sock, group, sessionId, proposal, options = {}) {
 
 if (geminiEnabled) {
   const { createTracker, fileStore, makeGeminiFunctions, verifyExtractions } = require('./gemini_conversation');
-  const { loadAlignmentConfig } = require('./alignment_config');
+  const { loadAlignmentConfig, enrichFromConfig = defaultEnrichFromConfig } = require('./alignment_config');
   const store = fileStore(sessionsFile);
   getAlignmentConfig = () => {
     if (!alignmentConfigPromise || Date.now() - alignmentConfigLoadedAt > CONFIG_TTL_MS) {
@@ -533,8 +535,9 @@ if (geminiEnabled) {
             if (!/^\s*(?:mm|cm|µm|μm|um|mils?|in|pol)\b/i.test(match[4])) missingUnits.add(match[1] + ' ' + match[2]);
           }
         }
+        const enrichedData = enrichFromConfig(data, await getAlignmentConfig().catch(() => null));
         const sent = await publishReview(activeSock, session.group, sessionId, {
-          data, conflicts, missingUnits:[...missingUnits], sourceVersion, startedAt:session.startedAt, contextText:session.messages.map(m => m.text || '').join('\n'),
+          data: enrichedData, conflicts, missingUnits:[...missingUnits], sourceVersion, startedAt:session.startedAt, contextText:session.messages.map(m => m.text || '').join('\n'),
           groupName: [...session.messages].reverse().find(m => m.groupName)?.groupName || '',
           attachmentPending: session.messages.some(m => /\[Leitura do anexo indisponível/.test(m.text)),
           authorizedSender: session.authorizedSender || session.messages.find(m => m.explicitMention && m.senderJid)?.senderJid || ''
@@ -682,18 +685,20 @@ async function handleConfirmation(sock, msg, text, quotedId) {
     console.log('Atualização incremental recebida:', groupJid, sessionId, corrections.map(c => c.key).join(','));
     const schema = await history.getRecordSchema(sheets, spreadsheetId, entry.tabTitle);
     const allowed = new Set(schema.flatMap(column => column.mappedAs || []));
+    if (allowed.has('class')) allowed.add('equipment');
     if (corrections.some(({ key }) => !allowed.has(key === 'observations' ? 'comments' : key))) {
       await reply('Um dos campos informados não tem coluna reconhecida na planilha.');
       return true;
     }
     for (const { key, value } of corrections) data[key] = value;
+    const enrichedData = defaultEnrichFromConfig(data, getAlignmentConfig ? await getAlignmentConfig().catch(() => null) : null);
     const conflicts = (entry.conflicts || []).filter(conflict =>
       !corrections.some(change => change.key === parseCorrection(`${conflict.field}: 0 mm`)[0]?.key)
     );
     const saved = await publishReview(sock, groupJid, sessionId, {
-      data, conflicts, missingUnits:(entry.missingUnits || []).filter(label => !corrections.some(change => foldText(label).replace(/ /g, '_') === change.key)), tabTitle: entry.tabTitle, groupName:entry.groupName, sourceVersion: entry.sourceVersion, startedAt: entry.startedAt, parentKey: key,
+      data: enrichedData, conflicts, missingUnits:(entry.missingUnits || []).filter(label => !corrections.some(change => foldText(label).replace(/ /g, '_') === change.key)), tabTitle: entry.tabTitle, groupName:entry.groupName, sourceVersion: entry.sourceVersion, startedAt: entry.startedAt, parentKey: key,
       authorizedSender: entry.authorizedSender, attachmentPending: entry.attachmentPending,
-      requireExisting: Boolean(entry.target?.row || entry.requireExisting) && history.sameEquipment(data, entry.data)
+      requireExisting: Boolean(entry.target?.row || entry.requireExisting) && history.sameEquipment(enrichedData, entry.data)
     }, { senderId: approverId, confirmationId: key });
     if (saved) {
       if (messageId) { markSeen(groupJid, messageId); saveSeenIds(); }
@@ -965,11 +970,13 @@ async function startBot() {
     if (connection === 'close') {
       if (activeSock === sock) activeSock = null;
       try { sock.ev.removeAllListeners?.(); } catch {}
-      const shouldReconnect = !shuttingDown && lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
+      const shouldReconnect = !shuttingDown && statusCode !== DisconnectReason.loggedOut;
       if (shouldReconnect) {
         if (!reconnectTimer) {
           const delay = Math.min(3000 * Math.pow(2, reconnectAttempt), 30000);
           reconnectAttempt += 1;
+          console.warn('Conexão WhatsApp fechada (status:', statusCode || 'desconhecido', '); reconectando em', delay, 'ms');
           reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
             startBot().catch(error => console.error('Falha ao reconectar ao WhatsApp:', error.message));
