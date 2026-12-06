@@ -215,18 +215,49 @@ test('valores divergentes não são oferecidos como medição confirmada na extr
  } finally {global.fetch=old;}
 });
 
-test('inspectAttachment usa attachmentModel dedicado e faz fallback para model em HTTP 404', async () => {
+test('inspectAttachment usa attachmentModel dedicado e faz fallback para model em HTTP 404/429', async () => {
  const old=global.fetch; const urls=[];
  global.fetch=async (url)=>{
   urls.push(url);
-  if (url.includes('gemini-4-neon')) return {ok:false, status:404};
+  if (url.includes('gemini-4-hydrogen')) return {ok:false, status:429};
   return {ok:true,json:async()=>({candidates:[{content:{parts:[{text:'{"records":[{"vessel":"Joe Griffin","equipment":"MCP 1","facts":[]}]}'}]}}]})};
  };
  try {
-  const g=makeGeminiFunctions({apiKey:'test',model:'gemini-3.1-flash-lite',attachmentModel:'gemini-4-neon',config:{},getRecordSchema:async()=>[],onExtract:async()=>({})});
+  const g=makeGeminiFunctions({apiKey:'test',model:'gemini-3.1-flash-lite',attachmentModel:'gemini-4-hydrogen',config:{},getRecordSchema:async()=>[],onExtract:async()=>({})});
   const summary=await g.inspectAttachment({caption:'',groupName:'Grupo',fileName:'tela.jpg',mimeType:'image/jpeg',data:Buffer.from('img')});
   assert.match(summary, /MCP 1/);
-  assert.ok(urls[0].includes('/models/gemini-4-neon:generateContent'));
-  assert.ok(urls[1].includes('/models/gemini-3.1-flash-lite:generateContent'));
+  assert.ok(urls[0].includes('/models/gemini-4-hydrogen:generateContent'));
+  assert.ok(urls.at(-1).includes('/models/gemini-3.1-flash-lite:generateContent'));
+ } finally {global.fetch=old;}
+});
+
+test('foto de tela sem nome do equipamento preserva medições lidas para complemento posterior', async () => {
+ const old=global.fetch;
+ global.fetch=async ()=>({ok:true,json:async()=>({candidates:[{content:{parts:[{text:JSON.stringify({
+  records:[{vessel:null,equipment:null,facts:[
+   {field:'Axial Vertical',value:'0.03 mm',evidence:'V superior 0.03 mm'},
+   {field:'Radial Vertical',value:'-0.07 mm',evidence:'V inferior -0.07 mm'},
+   {field:'Axial Horizontal',value:'0.00 mm',evidence:'H superior 0.00 mm'},
+   {field:'Radial Horizontal',value:'-0.02 mm',evidence:'H inferior -0.02 mm'}
+  ]}]
+ })}]}}]})});
+ try {
+  const schema=[
+   {title:'Axial Vertical',mappedAs:['axial_vertical']},
+   {title:'Radial Vertical',mappedAs:['radial_vertical']},
+   {title:'Axial Horizontal',mappedAs:['axial_horizontal']},
+   {title:'Radial Horizontal',mappedAs:['radial_horizontal']}
+  ];
+  const g=makeGeminiFunctions({apiKey:'test',model:'gemini-3.1-flash-lite',attachmentModel:'gemini-4-hydrogen',config:{},getRecordSchema:async()=>schema,onExtract:async()=>({})});
+  const summary=await g.inspectAttachment({caption:'@bot',groupName:'Grupo',fileName:'',mimeType:'image/jpeg',data:Buffer.from('img')});
+  assert.match(summary, /Axial Vertical: 0\.03 mm/);
+  assert.match(summary, /Radial Horizontal: -0\.02 mm/);
+  const {verifyExtraction}=require('../gemini_conversation');
+  const checked=verifyExtraction({status:'incomplete',vessel:null,equipment:null,fields:{}},[{text:`Conteúdo lido do anexo: ${summary}`}]);
+  assert.equal(checked.ok, true);
+  assert.equal(checked.fields['Axial vertical'], '0.03 mm');
+  assert.equal(checked.fields['Radial vertical'], '-0.07 mm');
+  assert.equal(checked.fields['Axial horizontal'], '0.00 mm');
+  assert.equal(checked.fields['Radial horizontal'], '-0.02 mm');
  } finally {global.fetch=old;}
 });

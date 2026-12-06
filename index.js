@@ -435,7 +435,7 @@ if (geminiEnabled) {
   gemini = makeGeminiFunctions({
     apiKey: process.env.GEMINI_API_KEY,
     model: process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite',
-    attachmentModel: process.env.GEMINI_ATTACHMENT_MODEL || 'gemini-4-neon',
+    attachmentModel: process.env.GEMINI_ATTACHMENT_MODEL || 'gemini-4-hydrogen',
     config: getAlignmentConfig,
     getRecordSchema: () => history.getRecordSchema(sheets, spreadsheetId),
     getRecordTabs: () => history.listTabs(sheets, spreadsheetId),

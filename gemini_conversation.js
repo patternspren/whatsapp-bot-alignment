@@ -255,7 +255,7 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
     try {
       return await geminiJson(apiKey, prompt, mediaModel, media);
     } catch (error) {
-      if (mediaModel && model && mediaModel !== model && [400, 403, 404].includes(error.status)) {
+      if (mediaModel && model && mediaModel !== model && [400, 403, 404, 429, 503].includes(error.status)) {
         console.warn(`Modelo de anexo ${mediaModel} indisponível (HTTP ${error.status}); usando ${model}.`);
         return geminiJson(apiKey, prompt, model, media);
       }
@@ -280,7 +280,7 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
     const schema = await getRecordSchema();
     const result = await geminiAttachmentJson([
       'Leia o documento inteiro. Primeiro identifique cada equipamento distinto que teve alinhamento. Um relatório com quatro geradores exige quatro registros separados, mesmo quando faltam medições.',
-      'Retorne JSON {"records":[{"vessel":"nome literal ou null","equipment":"tag literal","facts":[{"field":"título da coluna","value":"valor literal","evidence":"trecho literal ou identificação da figura e página"}]}]}. Se não houver atividade de alinhamento, retorne records vazio.',
+      'Retorne JSON {"records":[{"vessel":"nome literal ou null","equipment":"tag literal ou null","facts":[{"field":"título da coluna","value":"valor literal","evidence":"trecho literal ou identificação da figura e página"}]}]}. Se a imagem mostrar uma tela de medição sem identificar o equipamento, use equipment null e extraia normalmente todos os facts legíveis. Se não houver atividade de alinhamento, retorne records vazio.',
       'Para cada equipamento, compare com os cabeçalhos e use exatamente o título da coluna em field. Extraia GAP final, data e resultados finais quando legíveis; se um campo não estiver claro, omita esse fato. Preserve unidades, números e sinais.',
       'Não confunda folga de virabrequim com Coupling GAP. Não confunda medições antes/depois, tolerâncias e resultados. Não atribua executor pelo autor do documento. Não misture números de equipamentos diferentes.',
       'Referência do procedimento de coleta: na tela PRUFTECHNIK compatível, leia somente o quadro final inferior direito. V superior = axial vertical; V inferior = radial vertical; H superior = axial horizontal; H inferior = radial horizontal. A tabela pequena acima contém amostras e não é resultado final.',
@@ -443,9 +443,10 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
         console.warn('Leitura complementar de GAP indisponível:', error.message);
       }
     }
-    return records.filter(record => typeof record?.equipment === 'string' && record.equipment.trim())
+    return records
       .map(record => {
-        const facts = (Array.isArray(record.facts) ? record.facts : []).flatMap(fact => {
+        const eq = typeof record?.equipment === 'string' ? record.equipment.trim() : '';
+        const facts = (Array.isArray(record?.facts) ? record.facts : []).flatMap(fact => {
           if (!fact || typeof fact.field !== 'string' || typeof fact.value !== 'string' ||
               !fact.value.trim() || typeof fact.evidence !== 'string' ||
               !fold(fact.evidence).includes(fold(fact.value))) return [];
@@ -455,15 +456,17 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
             ? validTitles.get('coupling gap') : null);
           return column ? [`${column}: ${fact.value} (fonte: ${fact.evidence})`] : [];
         });
+        const disagreements = Array.isArray(record?.disagreements) ? record.disagreements : [];
+        if (!eq && !facts.length && !disagreements.length) return '';
         const lines = [
-          `Equipamento: ${record.equipment.trim()}`,
+          eq ? `Equipamento: ${eq}` : '',
           record.vessel ? `Embarcação: ${record.vessel}` : '',
           fileName ? `Document: ${fileName}` : '',
           ...facts,
-          ...(record.disagreements || []).map(d => `DIVERGENCIA_MEDICAO: ${JSON.stringify(d)}`)
+          ...disagreements.map(d => `DIVERGENCIA_MEDICAO: ${JSON.stringify(d)}`)
         ].filter(Boolean);
         return lines.join('\n');
-      }).join('\n\n--- OUTRO EQUIPAMENTO ---\n\n');
+      }).filter(Boolean).join('\n\n--- OUTRO EQUIPAMENTO ---\n\n');
   }
   async function classify(previousMessages, currentMessage) {
     const transcript = [...previousMessages, currentMessage].map((message, index) => ({
@@ -649,27 +652,29 @@ function verifyExtraction(result, transcript) {
     const value = verifiedValue(result.fields?.[key]) || verifiedString(result.fields?.[key], label);
     if (value) fields[label] = value;
   }
+  const collectFrom = (list) => {
+    for (const [key, label] of Object.entries(FIELD_LABELS)) {
+      if (fields[label]) continue;
+      const allowedLabels = new Set(labelForms(label));
+      const candidates = list.flatMap(({ text: section }) => section.split('\n').flatMap(line => {
+        const match = line.match(/^([^:]+):\s*(.*?)\s+\(fonte:\s*(.+)\)$/i);
+        if (!match || !allowedLabels.has(fold(match[1].trim())) || !match[2].trim()) return [];
+        return fold(match[3]).includes(fold(match[2])) || normalizeNumExpr(match[3]).includes(normalizeNumExpr(match[2]))
+          ? [match[2].trim()] : [];
+      }));
+      const unique = [...new Set(candidates)];
+      if (unique.length === 1) fields[label] = unique[0];
+    }
+  };
   if (equipment !== 'não informado' && names.length === 1 && eqNorm(names[0]) === eqNorm(equipment)) {
     const matchingSections = sections.filter(({ text }) => {
       const eqMatch = text.match(/^\s*Equipamento:\s*(.+)$/im);
       return eqMatch && eqNorm(eqMatch[1]) === eqNorm(equipment);
     });
-    const collectFrom = (list) => {
-      for (const [key, label] of Object.entries(FIELD_LABELS)) {
-        if (fields[label]) continue;
-        const allowedLabels = new Set(labelForms(label));
-        const candidates = list.flatMap(({ text: section }) => section.split('\n').flatMap(line => {
-          const match = line.match(/^([^:]+):\s*(.*?)\s+\(fonte:\s*(.+)\)$/i);
-          if (!match || !allowedLabels.has(fold(match[1].trim())) || !match[2].trim()) return [];
-          return fold(match[3]).includes(fold(match[2])) || normalizeNumExpr(match[3]).includes(normalizeNumExpr(match[2]))
-            ? [match[2].trim()] : [];
-        }));
-        const unique = [...new Set(candidates)];
-        if (unique.length === 1) fields[label] = unique[0];
-      }
-    };
     collectFrom(latestSections);
     if (matchingSections.length) collectFrom(matchingSections);
+  } else if (latestSections.length === 1 && names.length === 0) {
+    collectFrom(latestSections);
   }
   // Quando a unidade não for informada nas medições, assume "mm" por padrão (preservando unidade explícita quando informada).
   const explicitUnit = String(fields['Unidade das medições'] || '').match(/^(mm|cm|µm|μm|um|mils?|in|pol)$/i)?.[1];
