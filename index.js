@@ -526,15 +526,6 @@ if (geminiEnabled) {
           if (key) data[key] = 'usuário passou informação divergente';
         }
         const missingUnits = new Set(checked.missingUnits || []);
-        for (const conflict of conflicts) {
-          if (/^[+-]?\d+(?:[.,]\d+)?$/.test(String(conflict.caption || '').trim())) missingUnits.add(conflict.field);
-        }
-        for (const message of session.messages) {
-          const source = String(message.text || '').split('Conteúdo lido do anexo:')[0];
-          for (const match of source.matchAll(/\b(axial|radial)\s+(vertical|horizontal)\s*:\s*([+-]?\d+(?:[.,]\d+)?)(?![\d.,])([^\n;\/]*)/gi)) {
-            if (!/^\s*(?:mm|cm|µm|μm|um|mils?|in|pol)\b/i.test(match[4])) missingUnits.add(match[1] + ' ' + match[2]);
-          }
-        }
         const enrichedData = enrichFromConfig(data, await getAlignmentConfig().catch(() => null));
         const sent = await publishReview(activeSock, session.group, sessionId, {
           data: enrichedData, conflicts, missingUnits:[...missingUnits], sourceVersion, startedAt:session.startedAt, contextText:session.messages.map(m => m.text || '').join('\n'),
@@ -543,6 +534,15 @@ if (geminiEnabled) {
           authorizedSender: session.authorizedSender || session.messages.find(m => m.explicitMention && m.senderJid)?.senderJid || ''
         });
         if (!sent) deliveryFailed = true;
+      }
+      if (proposed.size === 0 && pending > 0 && activeSock) {
+        const state = session.group + '|' + session.startedAt + '|ambiguous_extraction';
+        if (!notificationStates.has(state)) {
+          try {
+            await activeSock.sendMessage(session.group, { text: 'Não consegui identificar com segurança a embarcação ou o equipamento deste alinhamento. Informe embarcação e equipamento (ex.: “Vessel: Joe Griffin” e “Equipamento: MCP 1”).' });
+            notificationStates.add(state);
+          } catch {}
+        }
       }
       return {proposed:proposed.size, pending, deliveryFailed};
     })

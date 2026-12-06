@@ -1084,11 +1084,17 @@ test('QA realista 6: restrição opcional de remetente e diagnóstico claro para
       messageTimestamp: ts + 10,
       message: { extendedTextMessage: { text: 'Radial Vertical: 0,05', contextInfo: { stanzaId: propB.id } } }
     });
+    await botB.handle({
+      key: { remoteJid: group, id: 'b-4', participant: isabela },
+      messageTimestamp: ts + 15,
+      message: { extendedTextMessage: { text: 'Radial Horizontal: abc', contextInfo: { stanzaId: botB.sentMessages.at(-1).id } } }
+    });
 
     assert.match(botB.sentMessages[1].text, /Campo não reconhecido: “Maker/);
-    assert.match(botB.sentMessages[2].text, /Informe um valor válido e a unidade para: Radial Vertical/);
     assert.equal(modelB.cell(3, 3), 'não informado');
-    assert.equal(modelB.cell(3, 11), 'não informado');
+    assert.equal(modelB.cell(3, 11), '0.05 mm');
+    assert.match(botB.sentMessages.at(-1).text, /Informe um valor válido e a unidade para: Radial Horizontal/);
+    assert.equal(modelB.cell(3, 12), 'não informado');
   } finally {
     botB.cleanup();
   }

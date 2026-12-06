@@ -145,9 +145,12 @@ function parseCorrection(text, conflicts = [], data = {}) {
             return m ? [m[1].toLowerCase().replace('μ','µ')] : [];
           }))];
           if (units.length === 1) [unit] = units;
+          else if (units.length === 0) unit = 'mm';
         }
         if (!unit) { invalidFields.push(match[1].trim()); continue; }
         value = `${measured[1].replace(',', '.')} ${unit.toLowerCase()}`;
+      } else if (key === 'coupling_gap' && /^[+-]?\d+(?:[.,]\d+)?$/.test(value)) {
+        value = `${value.replace(',', '.')} mm`;
       }
       corrections.push({key, value});
     }
@@ -157,14 +160,14 @@ function parseCorrection(text, conflicts = [], data = {}) {
     if (!key || corrections.some(change => change.key === key)) continue;
     const label = labels.find(item => FIELD_KEYS[fold(item)] === key);
     if (!label) continue;
-    const pattern = new RegExp(`\\b${label.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\$&')}\\s+([+-]?\\d+(?:[.,]\\d+)?)\\s*mm\\b`, 'i');
+    const pattern = new RegExp(`\\b${label.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\$&')}\\s+([+-]?\\d+(?:[.,]\\d+)?)(?:\\s*(mm|cm|µm|μm|um|mils?|in|pol))?\\b`, 'i');
     const match = source.match(pattern);
-    if (match) corrections.push({key, value:match[1].replace(',', '.') + ' mm'});
+    if (match) corrections.push({key, value:`${match[1].replace(',', '.')} ${(match[2] || 'mm').toLowerCase()}`});
   }
   if (!corrections.length && conflicts.length === 1) {
     const key = FIELD_KEYS[fold(conflicts[0].field)];
-    const bare = source.trim().match(/^(?:é|e|o correto é|correto é|valor correto é|fica em)?\s*([+-]?\d+(?:[.,]\d+)?)\s*mm[.!]?$/i);
-    if (key && bare) corrections.push({key, value:bare[1].replace(',', '.') + ' mm'});
+    const bare = source.trim().match(/^(?:é|e|o correto é|correto é|valor correto é|fica em)?\s*([+-]?\d+(?:[.,]\d+)?)\s*(mm|cm|µm|μm|um|mils?|in|pol)[.!]?$/i);
+    if (key && bare) corrections.push({key, value:`${bare[1].replace(',', '.')} ${bare[2].toLowerCase()}`});
   }
   const seen = new Set();
   const result = corrections.filter(change => {

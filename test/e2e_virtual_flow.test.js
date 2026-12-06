@@ -638,7 +638,7 @@ test('E2E multiaba: imagem, dois grupos e atualização incremental preservam o 
     assert.equal(records['Shaft gen - redutora '][2][3],'09/03/2023');
     assert.equal(records.MCP[2][0],'JOE GRIFFIN'); assert.equal(records.MCP[3][0],'Outro Barco');
     const prompt=bot.sentMessages.find(m=>m.group==='pride@g.us' && /linha 4/.test(m.text));
-    assert.ok(prompt); assert.match(prompt.text,/Shaft gen - redutora/); assert.match(prompt.text,/unidade das medições/i); assert.match(prompt.text,/Coupling GAP/);
+    assert.ok(prompt); assert.match(prompt.text,/Shaft gen - redutora/); assert.match(prompt.text,/Divergência em Axial Vertical/); assert.match(prompt.text,/Coupling GAP/);
     await bot.handle({key:{remoteJid:'pride@g.us',id:'p2',participant:user},messageTimestamp:timestamp+1,message:{extendedTextMessage:{text:'Coupling GAP: -150 mm',contextInfo:{stanzaId:prompt.id}}}});
     assert.equal(records['Shaft gen - redutora '][3][10],'-150 mm');
     assert.equal(records['Shaft gen - redutora '][2][3],'09/03/2023');

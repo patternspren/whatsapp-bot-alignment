@@ -53,12 +53,13 @@ test('esquema é descoberto pela primeira aba com cabeçalhos válidos',async()=
   assert.ok((await getRecordSchema(sheet,'records')).some(column=>column.mappedAs.includes('equipment')));
 });
 
-test('extração inicial sem unidade não grava medição nem inventa milímetros', () => {
+test('extração inicial sem unidade assume mm por padrão e preserva unidade explícita', () => {
   const {verifyExtraction} = require('../gemini_conversation');
-  const text='Navegantes Pride gerador de eixo axial vertical: 0.03';
+  const text='Navegantes Pride gerador de eixo axial vertical: 0.03 radial vertical: -0.05 cm';
   const item = value => ({value,message:1,quote:text});
-  const result = verifyExtraction({status:'ready', vessel:item('Navegantes Pride'), equipment:item('gerador de eixo'), fields:{axial_vertical:item('0.03')}},[{text}]);
-  assert.equal(result.fields['Axial vertical'], undefined);
+  const result = verifyExtraction({status:'ready', vessel:item('Navegantes Pride'), equipment:item('gerador de eixo'), fields:{axial_vertical:item('0.03'), radial_vertical:item('-0.05 cm')}},[{text}]);
+  assert.equal(result.fields['Axial vertical'], '0.03 mm');
+  assert.equal(result.fields['Radial vertical'], '-0.05 cm');
 });
 
 test('glossário numerado compartilha família e contexto desempata pares', () => {

@@ -33,8 +33,9 @@ test('correção exige campo e preserva sinal e decimal',()=>{
  assert.equal(isApproval('confirmado os dados'),true);
  assert.equal(isApproval('@999888777 confirmado'),true);
  assert.deepEqual(parseCorrection('@999888777\naxial vertical: -0.01\nexecutor: navship',[{field:'Axial Vertical',caption:'-0.015 mm',visual:'-0.01 mm'}]),[{key:'axial_vertical',value:'-0.01 mm'},{key:'executor',value:'navship'}]);
- assert.deepEqual(parseCorrection('axial vertical: -0.01').invalidFields,['axial vertical']);
+ assert.deepEqual(parseCorrection('axial vertical: -0.01'),[{key:'axial_vertical',value:'-0.01 mm'}]);
  assert.deepEqual(parseCorrection('axial vertical: -0.01',[{field:'Axial Vertical',caption:'-0.015 mm',visual:'-0.01 cm'}]).invalidFields,['axial vertical']);
+ assert.deepEqual(parseCorrection('axial vertical: abc').invalidFields,['axial vertical']);
  assert.equal(isApproval('confirmo?'),false);
  assert.equal(isApproval('sim, correto'),true);
  assert.equal(isApproval('não, axial vertical: -0.01 mm'),false);
