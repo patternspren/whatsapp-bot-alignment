@@ -248,8 +248,20 @@ async function geminiJson(apiKey, prompt, model = 'gemini-3.1-flash-lite', media
   throw lastError;
 }
 
-function makeGeminiFunctions({ apiKey, model, onExtract, config, getRecordSchema = async () => ({}), getRecordTabs = async () => [] }) {
+function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config, getRecordSchema = async () => ({}), getRecordTabs = async () => [] }) {
   const configContext = async () => JSON.stringify((typeof config === 'function' ? await config() : await config) || {});
+  const mediaModel = attachmentModel || model;
+  async function geminiAttachmentJson(prompt, media) {
+    try {
+      return await geminiJson(apiKey, prompt, mediaModel, media);
+    } catch (error) {
+      if (mediaModel && model && mediaModel !== model && [400, 403, 404].includes(error.status)) {
+        console.warn(`Modelo de anexo ${mediaModel} indisponível (HTTP ${error.status}); usando ${model}.`);
+        return geminiJson(apiKey, prompt, model, media);
+      }
+      throw error;
+    }
+  }
   async function detect(message, context = []) {
     const result = await geminiJson(apiKey, [
       'Identifique pelo contexto se a conversa descreve uma atividade de alinhamento de máquinas ou eixos, mesmo sem usar a palavra alinhamento.',
@@ -266,7 +278,7 @@ function makeGeminiFunctions({ apiKey, model, onExtract, config, getRecordSchema
     if (/\b(?:procedimento|instru[cç][aã]o|manual)\b/i.test(fileName || '') &&
         /alinhamento|alignment/i.test(fileName || '') && !caption?.trim()) return 'Documento de referência sobre procedimento de alinhamento; nenhuma atividade ou medição reportada.';
     const schema = await getRecordSchema();
-    const result = await geminiJson(apiKey, [
+    const result = await geminiAttachmentJson([
       'Leia o documento inteiro. Primeiro identifique cada equipamento distinto que teve alinhamento. Um relatório com quatro geradores exige quatro registros separados, mesmo quando faltam medições.',
       'Retorne JSON {"records":[{"vessel":"nome literal ou null","equipment":"tag literal","facts":[{"field":"título da coluna","value":"valor literal","evidence":"trecho literal ou identificação da figura e página"}]}]}. Se não houver atividade de alinhamento, retorne records vazio.',
       'Para cada equipamento, compare com os cabeçalhos e use exatamente o título da coluna em field. Extraia GAP final, data e resultados finais quando legíveis; se um campo não estiver claro, omita esse fato. Preserve unidades, números e sinais.',
@@ -279,7 +291,7 @@ function makeGeminiFunctions({ apiKey, model, onExtract, config, getRecordSchema
       'ARQUIVO: ' + JSON.stringify(fileName || ''),
       'LEGENDA: ' + JSON.stringify(caption || ''),
       'CABEÇALHOS DA PLANILHA: ' + JSON.stringify(schema)
-    ].join('\n'), model, [{ mimeType, data }]);
+    ].join('\n'), [{ mimeType, data }]);
     const records = Array.isArray(result) && result.length === 1 && Array.isArray(result[0]?.records)
       ? result[0].records : Array.isArray(result) ? result : result?.records;
     if (!Array.isArray(records)) return typeof result?.summary === 'string' ? result.summary.trim() : '';
@@ -327,11 +339,11 @@ function makeGeminiFunctions({ apiKey, model, onExtract, config, getRecordSchema
             .filter(fact => !pictureFields.has(fold(fact.field)));
         }
         try {
-          const reading = await geminiJson(apiKey, [
+          const reading = await geminiAttachmentJson([
             'Leia SOMENTE a imagem anexada, sem receber a legenda textual. Se houver tela PRUFTECHNIK com quadro de resultados finais no canto inferior direito, transcreva literalmente os dois números V e os dois números H.',
             'V superior = Axial Vertical, V inferior = Radial Vertical; H superior = Axial Horizontal, H inferior = Radial Horizontal. Ignore a pequena tabela de amostras acima e números de pé manco.',
             'Retorne JSON {"compatible":true,"unit":"mm","values":{"Axial Vertical":"0.12","Radial Vertical":"-0.07","Axial Horizontal":"0.04","Radial Horizontal":"-0.03"}}. unit deve ser a unidade visível na tela. Se não houver tela legível, retorne compatible false e values vazio.'
-          ].join('\n'), model, [{ mimeType, data }]);
+          ].join('\n'), [{ mimeType, data }]);
           const visual = Array.isArray(reading) && reading.length === 1 ? reading[0] : reading;
           const visualUnit = normUnit(visual?.unit);
           const number = value => {
@@ -375,12 +387,12 @@ function makeGeminiFunctions({ apiKey, model, onExtract, config, getRecordSchema
     }
     if (mimeType === 'application/pdf' && records.length && (validTitles.has('data') || validTitles.has('date'))) {
       try {
-        const result = await geminiJson(apiKey, [
+        const result = await geminiAttachmentJson([
           'Examine o relatório inteiro e identifique o período geral de execução que abrange explicitamente os equipamentos identificados.',
           'Retorne JSON {"period":{"value":"intervalo literal incluindo as duas datas","evidence":"trecho literal que contém o intervalo","page":1}}.',
           'Use null quando não houver um intervalo geral explícito ou quando sua abrangência for incerta. Não use data de emissão, de criação nem atribua uma data pontual a cada equipamento.',
           'EQUIPAMENTOS: ' + JSON.stringify(records.map(record => record.equipment))
-        ].join('\n'), model, [{ mimeType, data }]);
+        ].join('\n'), [{ mimeType, data }]);
         const period = result?.period;
         if (typeof period?.value === 'string' && typeof period.evidence === 'string' &&
             (period.value.match(/\b\d{1,2}[/.\-]\d{1,2}[/.\-]\d{4}\b/g) || []).length === 2 &&
@@ -400,12 +412,12 @@ function makeGeminiFunctions({ apiKey, model, onExtract, config, getRecordSchema
     }
     if (mimeType === 'application/pdf' && records.length > 1 && validTitles.has('coupling gap')) {
       try {
-        const supplemental = await geminiJson(apiKey, [
+        const supplemental = await geminiAttachmentJson([
           'Examine o PDF completo. Para cada equipamento numerado, extraia a distância final do GAP do acoplamento entre motor e gerador após alinhamento, quando informada.',
           'Nunca use folga axial do virabrequim, pré GAP nem GAP inicial. Não misture equipamentos. O trecho de evidência deve conter literalmente o valor e a unidade.',
           'Retorne JSON {"records":[{"equipment":"nome literal","coupling_gap":{"value":"número e unidade","evidence":"citação textual com o mesmo número e unidade","page":1}}]}. Use null se não houver medida final clara.',
           'EQUIPAMENTOS IDENTIFICADOS: ' + JSON.stringify(records.map(record => record.equipment))
-        ].join('\n'), model, [{ mimeType, data }]);
+        ].join('\n'), [{ mimeType, data }]);
         const key = value => fold(value)
           .replace(/\b(?:diesel generator|diesel gerador|gerador diesel|grupo gerador|genset|dg)\s*#?\s*0*(\d+)\b/g, 'dg$1')
           .replace(/\b(?:motor de combustao principal|motor principal|main engine|mcp)(?:\s*#?\s*0*(\d+))?\b/g, (_, num) => num ? `mcp${num}` : 'mcp')

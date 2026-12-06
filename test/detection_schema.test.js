@@ -214,3 +214,19 @@ test('valores divergentes não são oferecidos como medição confirmada na extr
   assert.doesNotMatch(prompt, /-0\.1 mm/); assert.doesNotMatch(prompt, /-0\.01 mm/); assert.match(prompt,/aguardando confirmação/);
  } finally {global.fetch=old;}
 });
+
+test('inspectAttachment usa attachmentModel dedicado e faz fallback para model em HTTP 404', async () => {
+ const old=global.fetch; const urls=[];
+ global.fetch=async (url)=>{
+  urls.push(url);
+  if (url.includes('gemini-4-neon')) return {ok:false, status:404};
+  return {ok:true,json:async()=>({candidates:[{content:{parts:[{text:'{"records":[{"vessel":"Joe Griffin","equipment":"MCP 1","facts":[]}]}'}]}}]})};
+ };
+ try {
+  const g=makeGeminiFunctions({apiKey:'test',model:'gemini-3.1-flash-lite',attachmentModel:'gemini-4-neon',config:{},getRecordSchema:async()=>[],onExtract:async()=>({})});
+  const summary=await g.inspectAttachment({caption:'',groupName:'Grupo',fileName:'tela.jpg',mimeType:'image/jpeg',data:Buffer.from('img')});
+  assert.match(summary, /MCP 1/);
+  assert.ok(urls[0].includes('/models/gemini-4-neon:generateContent'));
+  assert.ok(urls[1].includes('/models/gemini-3.1-flash-lite:generateContent'));
+ } finally {global.fetch=old;}
+});
