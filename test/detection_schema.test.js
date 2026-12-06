@@ -261,3 +261,39 @@ test('foto de tela sem nome do equipamento preserva medições lidas para comple
   assert.equal(checked.fields['Radial horizontal'], '-0.02 mm');
  } finally {global.fetch=old;}
 });
+
+test('foto única com unidade separada na evidência e rótulo diferente da legenda preserva medições', async () => {
+ const old=global.fetch;
+ global.fetch=async ()=>({ok:true,json:async()=>({candidates:[{content:{parts:[{text:JSON.stringify({
+  records:[{vessel:null,equipment:'Alinhador 2',facts:[
+   {field:'Axial Vertical',value:'0.03 mm',evidence:'Quadro inferior direito V superior 0.03 (mm no topo)'},
+   {field:'Radial Vertical',value:'-0.07 mm',evidence:'Quadro inferior direito V inferior -0.07 (mm no topo)'},
+   {field:'Axial Horizontal',value:'0.00 mm',evidence:'Quadro inferior direito H superior 0.00 (mm no topo)'},
+   {field:'Radial Horizontal',value:'-0.02 mm',evidence:'Quadro inferior direito H inferior -0.02 (mm no topo)'}
+  ]}]
+ })}]}}]})});
+ try {
+  const schema=[
+   {title:'Axial Vertical',mappedAs:['axial_vertical']},
+   {title:'Radial Vertical',mappedAs:['radial_vertical']},
+   {title:'Axial Horizontal',mappedAs:['axial_horizontal']},
+   {title:'Radial Horizontal',mappedAs:['radial_horizontal']}
+  ];
+  const g=makeGeminiFunctions({apiKey:'test',model:'gemini-3.1-flash-lite',attachmentModel:'gemini-4-hydrogen',config:{},getRecordSchema:async()=>schema,onExtract:async()=>({})});
+  const summary=await g.inspectAttachment({caption:'Deborah Key MCP 01',groupName:'Grupo',fileName:'',mimeType:'image/jpeg',data:Buffer.from('img')});
+  assert.match(summary, /Axial Vertical: 0\.03 mm/);
+  assert.match(summary, /Radial Horizontal: -0\.02 mm/);
+  const {verifyExtractions}=require('../gemini_conversation');
+  const [checked]=verifyExtractions({records:[{
+   status:'incomplete',
+   vessel:{value:'Deborah Key',message:1,quote:'Deborah Key MCP 01'},
+   equipment:{value:'MCP 01',message:1,quote:'Deborah Key MCP 01'},
+   fields:{}
+  }]},[{text:`Deborah Key MCP 01\nConteúdo lido do anexo: ${summary}`}]);
+  assert.equal(checked.ok, true);
+  assert.equal(checked.fields['Axial vertical'], '0.03 mm');
+  assert.equal(checked.fields['Radial vertical'], '-0.07 mm');
+  assert.equal(checked.fields['Axial horizontal'], '0.00 mm');
+  assert.equal(checked.fields['Radial horizontal'], '-0.02 mm');
+ } finally {global.fetch=old;}
+});

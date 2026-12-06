@@ -528,10 +528,12 @@ if (geminiEnabled) {
         }
         const missingUnits = new Set(checked.missingUnits || []);
         const enrichedData = enrichFromConfig(data, await getAlignmentConfig().catch(() => null));
+        const lastFailedIdx = session.messages.findLastIndex(m => /\[Leitura do anexo indisponível/.test(m.text));
+        const lastReadIdx = session.messages.findLastIndex(m => /Conteúdo lido do anexo:/.test(m.text));
         const sent = await publishReview(activeSock, session.group, sessionId, {
           data: enrichedData, conflicts, missingUnits:[...missingUnits], sourceVersion, startedAt:session.startedAt, contextText:session.messages.map(m => m.text || '').join('\n'),
           groupName: [...session.messages].reverse().find(m => m.groupName)?.groupName || '',
-          attachmentPending: session.messages.some(m => /\[Leitura do anexo indisponível/.test(m.text)),
+          attachmentPending: lastFailedIdx > lastReadIdx,
           authorizedSender: session.authorizedSender || session.messages.find(m => m.explicitMention && m.senderJid)?.senderJid || ''
         });
         if (!sent) deliveryFailed = true;

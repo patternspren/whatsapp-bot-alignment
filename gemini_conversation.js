@@ -448,8 +448,11 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
         const eq = typeof record?.equipment === 'string' ? record.equipment.trim() : '';
         const facts = (Array.isArray(record?.facts) ? record.facts : []).flatMap(fact => {
           if (!fact || typeof fact.field !== 'string' || typeof fact.value !== 'string' ||
-              !fact.value.trim() || typeof fact.evidence !== 'string' ||
-              !fold(fact.evidence).includes(fold(fact.value))) return [];
+              !fact.value.trim() || typeof fact.evidence !== 'string') return [];
+          const valBare = fact.value.trim().replace(/\s*(?:mm|cm|µm|μm|um|mils?|in|pol)$/i, '').trim();
+          const hasEvidence = fold(fact.evidence).includes(fold(fact.value)) ||
+            (valBare && /^[+-]?\d+(?:[.,]\d+)?$/.test(valBare) && fold(fact.evidence).includes(fold(valBare)));
+          if (!hasEvidence) return [];
           const field = fold(fact.field);
           if (/virabrequim|pre.?gap|inicial|antes/.test(field)) return [];
           const column = validTitles.get(field) || (/^(?:gap final|coupling gap final)$/.test(field)
@@ -554,14 +557,14 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
   return { detect, classify, finish, ask, inspectAttachment };
 }
 
-function verifyExtraction(result, transcript) {
+function verifyExtraction(result, transcript, { singleRecord = false } = {}) {
   if (!result || !['ready', 'incomplete'].includes(result.status)) return { ok: false, reason: 'extração ambígua' };
   const fold = (value) => String(value).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase();
   const normalizeWs = value => fold(value).replace(/\s+/g, ' ').trim();
   const normalizeNumExpr = value => normalizeWs(value).replace(/(\d),(\d)/g, '$1.$2').replace(/(\d)\s*(mm|cm|µm|μm|um|mils?|in|pol)\b/gi, '$1 $2');
   const eqNorm = value => normalizeWs(value)
     .replace(/\b(?:diesel generator|diesel gerador|gerador diesel|grupo gerador|genset|dg)\s*#?\s*0*(\d+)\b/g, 'dg$1')
-    .replace(/\b(?:motor de combustao principal|motor principal|main engine|mcp)(?:\s*#?\s*0*(\d+))?\b/g, (_, num) => num ? `mcp${num}` : 'mcp')
+    .replace(/\b(?:motor de combustao principal|motor de propulsao(?: principal)?|motor principal|main engine|propulsion engine|mcp)(?:\s*(?:no\.?\s*)?#?\s*0*(\d+))?\b/g, (_, num) => num ? `mcp${num}` : 'mcp')
     .replace(/\b(?:bombordo|portside|port)\b/g, 'bb')
     .replace(/\b(?:boreste|starboard|stbd)\b/g, 'be')
     .replace(/[^a-z0-9]/g, '');
@@ -659,7 +662,10 @@ function verifyExtraction(result, transcript) {
       const candidates = list.flatMap(({ text: section }) => section.split('\n').flatMap(line => {
         const match = line.match(/^([^:]+):\s*(.*?)\s+\(fonte:\s*(.+)\)$/i);
         if (!match || !allowedLabels.has(fold(match[1].trim())) || !match[2].trim()) return [];
-        return fold(match[3]).includes(fold(match[2])) || normalizeNumExpr(match[3]).includes(normalizeNumExpr(match[2]))
+        const bareVal = match[2].trim().replace(/\s*(?:mm|cm|µm|μm|um|mils?|in|pol)$/i, '').trim();
+        return fold(match[3]).includes(fold(match[2])) ||
+          normalizeNumExpr(match[3]).includes(normalizeNumExpr(match[2])) ||
+          (bareVal && /^[+-]?\d+(?:[.,]\d+)?$/.test(bareVal) && normalizeNumExpr(match[3]).includes(normalizeNumExpr(bareVal)))
           ? [match[2].trim()] : [];
       }));
       const unique = [...new Set(candidates)];
@@ -673,7 +679,7 @@ function verifyExtraction(result, transcript) {
     });
     collectFrom(latestSections);
     if (matchingSections.length) collectFrom(matchingSections);
-  } else if (latestSections.length === 1 && names.length === 0) {
+  } else if (latestSections.length === 1 && (names.length === 0 || (singleRecord && names.length === 1))) {
     collectFrom(latestSections);
   }
   // Quando a unidade não for informada nas medições, assume "mm" por padrão (preservando unidade explícita quando informada).
@@ -695,7 +701,7 @@ function verifyExtraction(result, transcript) {
 function verifyExtractions(result, transcript) {
   const records = Array.isArray(result?.records) ? result.records : [result];
   if (!records.length) return [{ ok: false, reason: 'nenhum registro identificado' }];
-  return records.map(record => verifyExtraction(record, transcript));
+  return records.map(record => verifyExtraction(record, transcript, { singleRecord: records.length === 1 }));
 }
 
 module.exports = { createTracker, fileStore, geminiJson, makeGeminiFunctions, verifyExtraction, verifyExtractions };
