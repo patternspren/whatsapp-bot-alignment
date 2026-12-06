@@ -507,7 +507,7 @@ function makeGeminiFunctions({ apiKey, model, onExtract, config, getRecordSchema
       'Use o título do grupo como evidência contextual da embarcação. Use a configuração online (taxonomia, glossário e combinações) para reconhecer nomes alternativos. equipment é a identificação do conjunto alinhado, não uma classe genérica.',
       'Compare a conversa com os cabeçalhos reais da planilha a seguir. Mapeie apenas para campos que existam nesses cabeçalhos e respeite o grupo dos títulos repetidos. Cabeçalhos sem correspondência permanecem sem informação.',
       'Extraia apenas valores que as mensagens afirmam explicitamente. Preserve datas parciais sem acrescentar ano. Mantenha tolerâncias separadas de medições. Registre medições após ajuste nas quatro direções apenas quando isso estiver explícito; medições anteriores ficam nos campos *_before. Não calcule, converta, complete, atribua autoria nem adivinhe dados ausentes.',
-      'Cada valor não nulo precisa apontar para o número da mensagem e conter uma quote literal daquela mensagem que inclua o valor. Use incomplete quando faltarem campos. Use ambiguous somente para o registro cuja identidade ou associação for incerta. Não descarte outros equipamentos claros.',
+      'Cada valor não nulo precisa apontar para o número da mensagem e conter uma quote literal daquela mensagem que inclua o valor. Use incomplete quando faltarem campos. Se embarcação e equipamento foram informados (ex.: "MCP do Navio A" ou "gerador de eixo do Navio B"), NÃO use status ambiguous apenas porque faltou bordo (bombordo/boreste), número (No.1/No.2) ou unidade — use incomplete com os valores literais informados. Use ambiguous somente quando a identidade ou associação for realmente incerta. Não descarte outros equipamentos claros.',
       'Use status ready somente quando vessel, equipment e ao menos um campo de histórico estiverem claros. Use as grafias e unidades originais.',
       'MOTIVO DE FECHAMENTO: ' + reason,
       'ABAS DISPONÍVEIS (contexto auxiliar; destino decidido pelo sistema): ' + JSON.stringify(await getRecordTabs()),
@@ -659,15 +659,16 @@ function verifyExtraction(result, transcript) {
     collectFrom(latestSections);
     if (matchingSections.length) collectFrom(matchingSections);
   }
-  // Não inventa unidade para valores extraídos inicialmente; a regra é a mesma da resposta incremental.
+  // Quando a unidade não for informada nas medições, assume "mm" por padrão (preservando unidade explícita quando informada).
   const explicitUnit = String(fields['Unidade das medições'] || '').match(/^(mm|cm|µm|μm|um|mils?|in|pol)$/i)?.[1];
+  const defaultUnit = (explicitUnit || 'mm').toLowerCase().replace('μ', 'µ');
   const missingUnits = [];
-  for (const label of ['Axial vertical', 'Axial horizontal', 'Radial vertical', 'Radial horizontal']) {
+  for (const label of ['Axial vertical', 'Axial horizontal', 'Radial vertical', 'Radial horizontal', 'Coupling gap']) {
     const value = fields[label];
     if (!value) continue;
     if (/^[+-]?\d+(?:[.,]\d+)?\s*(?:mm|cm|µm|μm|um|mils?|in|pol)$/i.test(value)) continue;
-    if (explicitUnit && /^[+-]?\d+(?:[.,]\d+)?$/.test(value)) fields[label] = value.replace(',', '.') + ' ' + explicitUnit;
-    else { missingUnits.push(label); delete fields[label]; }
+    if (/^[+-]?\d+(?:[.,]\d+)?$/.test(value)) fields[label] = value.replace(',', '.') + ' ' + defaultUnit;
+    else if (label !== 'Coupling gap') { missingUnits.push(label); delete fields[label]; }
   }
   const input = [`Vessel: ${vessel}`, `Equipment: ${equipment}`];
   for (const [label, value] of Object.entries(fields)) input.push(`${label}: ${value}`);
