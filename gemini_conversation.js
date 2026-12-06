@@ -312,11 +312,13 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
       }
       if (!validTitles.has(base)) validTitles.set(base, col.title);
     }
-    // A legenda da pessoa e a tela são fontes independentes. Em caso de divergência,
-    // preserve o registro parcial e sinalize o campo em vez de gravar um número incerto.
-    if (/^image\//i.test(mimeType) && caption) {
+    // A legenda da pessoa e a tela são fontes independentes. Para toda imagem, aciona
+    // o leitor dedicado da tela quando houver medições na legenda (validação cruzada)
+    // ou quando as 4 medições ainda não tiverem sido extraídas na primeira passada.
+    if (/^image\//i.test(mimeType)) {
       const names = { 'axial vertical':'Axial Vertical', 'radial vertical':'Radial Vertical',
         'axial horizontal':'Axial Horizontal', 'radial horizontal':'Radial Horizontal' };
+      const pictureFields = new Set(Object.keys(names).map(fold));
       const normUnit = unit => {
         const u = String(unit || '').trim().toLowerCase().replace('μm', 'µm');
         if (u === 'um') return 'µm';
@@ -326,54 +328,84 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
       const SUPPORTED_UNITS = new Set(['mm', 'cm', 'µm', 'mils', 'in', 'pol']);
       const labeled = new Map();
       const disagreements = [];
-      for (const match of caption.matchAll(/\b(axial|radial)\s+(vertical|horizontal)\s*:\s*([+-]?\d+(?:[.,]\d+)?)(?:\s*(mm|cm|µm|μm|um|mils?|in|pol))?/gi)) {
+      for (const match of String(caption || '').matchAll(/\b(axial|radial)\s+(vertical|horizontal)\s*:\s*([+-]?\d+(?:[.,]\d+)?)(?:\s*(mm|cm|µm|μm|um|mils?|in|pol))?/gi)) {
         labeled.set(names[fold(match[1] + ' ' + match[2])], {
           raw: match[3],
           unit: match[4] ? normUnit(match[4]) : ''
         });
       }
-      if (labeled.size) {
-        const pictureFields = new Set(Object.keys(names).map(fold));
-        for (const record of records) {
-          record.facts = (Array.isArray(record.facts) ? record.facts : [])
-            .filter(fact => !pictureFields.has(fold(fact.field)));
+      const existingMeasureCount = records.length === 1
+        ? new Set((Array.isArray(records[0]?.facts) ? records[0].facts : [])
+            .map(fact => fold(fact?.field)).filter(f => pictureFields.has(f))).size
+        : 0;
+      const needsVisualRead = labeled.size > 0 || (records.length <= 1 && existingMeasureCount < 4);
+      if (needsVisualRead) {
+        if (labeled.size) {
+          for (const record of records) {
+            record.facts = (Array.isArray(record.facts) ? record.facts : [])
+              .filter(fact => !pictureFields.has(fold(fact.field)));
+          }
         }
         try {
           const reading = await geminiAttachmentJson([
-            'Leia SOMENTE a imagem anexada, sem receber a legenda textual. Se houver tela PRUFTECHNIK com quadro de resultados finais no canto inferior direito, transcreva literalmente os dois números V e os dois números H.',
-            'V superior = Axial Vertical, V inferior = Radial Vertical; H superior = Axial Horizontal, H inferior = Radial Horizontal. Ignore a pequena tabela de amostras acima e números de pé manco.',
-            'Retorne JSON {"compatible":true,"unit":"mm","values":{"Axial Vertical":"0.12","Radial Vertical":"-0.07","Axial Horizontal":"0.04","Radial Horizontal":"-0.03"}}. unit deve ser a unidade visível na tela. Se não houver tela legível, retorne compatible false e values vazio.'
+            'Leia SOMENTE a imagem anexada, sem considerar legenda textual. Procure uma tela de equipamento de alinhamento a laser.',
+            'Em tela PRUFTECHNIK (com quadro de resultados finais no canto inferior direito): V superior = Axial Vertical, V inferior = Radial Vertical; H superior = Axial Horizontal, H inferior = Radial Horizontal. Ignore a pequena tabela de amostras acima e números de pé manco.',
+            'Em outras telas de alinhamento a laser com linhas V (vertical) e H (horizontal) e dois valores por linha: valor angular/acoplamento = Axial, valor paralelo/deslocamento = Radial.',
+            'Retorne JSON {"compatible":true,"unit":"mm","values":{"Axial Vertical":"0.03","Radial Vertical":"-0.07","Axial Horizontal":"0.00","Radial Horizontal":"-0.02"}}. unit deve ser a unidade visível na tela (ex.: mm no topo). Se não houver tela legível, retorne compatible false e values vazio.'
           ].join('\n'), [{ mimeType, data }]);
           const visual = Array.isArray(reading) && reading.length === 1 ? reading[0] : reading;
           const visualUnit = normUnit(visual?.unit);
-          const number = value => {
+          const parseNumText = value => {
             if (typeof value !== 'string' && typeof value !== 'number') return null;
             const match = String(value).trim().match(/^([+-]?\d+(?:[.,]\d+)?)(?:\s*(?:mm|cm|µm|μm|um|mils?|in|pol))?$/i);
-            return match ? Number(match[1].replace(',', '.')) : null;
+            return match ? match[1].replace(',', '.') : null;
           };
-          if (visual?.compatible === true && SUPPORTED_UNITS.has(visualUnit)) {
-            for (const [title, item] of labeled) {
-              const captionUnit = item.unit || visualUnit;
-              const seen = number(visual.values?.[title]);
-              if (seen === null || captionUnit !== visualUnit || seen !== number(item.raw)) {
-                console.warn('Divergência entre legenda e tela:', title);
-                disagreements.push({
-                  field: title,
-                  caption: `${item.raw} ${captionUnit}`,
-                  visual: seen === null ? null : `${seen} ${visualUnit}`
+          const number = value => {
+            const textNum = parseNumText(value);
+            return textNum === null ? null : Number(textNum);
+          };
+          if (labeled.size) {
+            if (visual?.compatible === true && SUPPORTED_UNITS.has(visualUnit)) {
+              for (const [title, item] of labeled) {
+                const captionUnit = item.unit || visualUnit;
+                const seen = number(visual.values?.[title]);
+                if (seen === null || captionUnit !== visualUnit || seen !== number(item.raw)) {
+                  console.warn('Divergência entre legenda e tela:', title);
+                  disagreements.push({
+                    field: title,
+                    caption: `${item.raw} ${captionUnit}`,
+                    visual: seen === null ? null : `${seen} ${visualUnit}`
+                  });
+                  continue;
+                }
+                if (!validTitles.has(fold(title)) || records.length !== 1) continue;
+                records[0].facts.push({
+                  field: validTitles.get(fold(title)),
+                  value: `${item.raw} ${captionUnit}`,
+                  evidence: `Legenda validada na tela: ${title.toLowerCase()}: ${item.raw} ${captionUnit}`
                 });
-                continue;
               }
-              if (!validTitles.has(fold(title)) || records.length !== 1) continue;
-              records[0].facts.push({
-                field: validTitles.get(fold(title)),
-                value: `${item.raw} ${captionUnit}`,
-                evidence: `Legenda validada na tela: ${title.toLowerCase()}: ${item.raw} ${captionUnit}`
-              });
+            } else {
+              for (const [title, item] of labeled) {
+                disagreements.push({ field: title, caption: [item.raw, item.unit].filter(Boolean).join(' '), visual: null });
+              }
             }
-          } else {
-            for (const [title, item] of labeled) {
-              disagreements.push({ field: title, caption: [item.raw, item.unit].filter(Boolean).join(' '), visual: null });
+          } else if (visual?.compatible === true && visual?.values && typeof visual.values === 'object') {
+            const effectiveUnit = SUPPORTED_UNITS.has(visualUnit) ? visualUnit : 'mm';
+            if (!records.length) records.push({ vessel: null, equipment: null, facts: [] });
+            if (records.length === 1) {
+              records[0].facts = Array.isArray(records[0].facts) ? records[0].facts : [];
+              for (const title of Object.values(names)) {
+                if (!validTitles.has(fold(title))) continue;
+                if (records[0].facts.some(fact => fold(fact?.field) === fold(title))) continue;
+                const numText = parseNumText(visual.values[title]);
+                if (numText === null) continue;
+                records[0].facts.push({
+                  field: validTitles.get(fold(title)),
+                  value: `${numText} ${effectiveUnit}`,
+                  evidence: `Leitura visual da tela: ${title.toLowerCase()}: ${numText} ${effectiveUnit}`
+                });
+              }
             }
           }
         } catch (error) {

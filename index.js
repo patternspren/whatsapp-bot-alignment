@@ -874,7 +874,8 @@ async function handleMessageInternal(sock, msg, options = {}) {
             text += '\n[Leitura do anexo indisponível; confira os valores informados na legenda.]';
             if (!text) return;
           } else {
-            console.log('Anexo interpretado:', groupJid, messageId, summary.length);
+            const extractedFields = [...new Set(summary.split('\n').map(l => l.match(/^([^:]+):/)?.[1]?.trim()).filter(Boolean))].join(',');
+            console.log('Anexo interpretado:', groupJid, messageId, summary.length, extractedFields);
             text = [text, `Conteúdo lido do anexo: ${summary}`].filter(Boolean).join('\n');
           }
         } catch (error) {
