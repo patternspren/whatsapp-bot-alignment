@@ -1,4 +1,4 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage, generateWAMessageFromContent } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage, generateWAMessageFromContent, fetchLatestWaWebVersion } = require('@whiskeysockets/baileys');
 const qrcode = require('qrcode-terminal');
 const { google } = require('googleapis');
 google.options({ fetchImplementation: fetch });
@@ -947,7 +947,17 @@ async function startBot() {
   console.log(allowedGroupJids.size ? `Bot restrito a ${allowedGroupJids.size} grupo(s).` : 'Bot habilitado para todos os grupos.');
   if (geminiEnabled) await getAlignmentConfig();
   const { state, saveCreds } = await useMultiFileAuthState(path.join(__dirname, 'auth_info_baileys'));
+  let version;
+  if (typeof fetchLatestWaWebVersion === 'function') {
+    try {
+      const latest = await fetchLatestWaWebVersion();
+      if (Array.isArray(latest?.version) && latest.version.length === 3) version = latest.version;
+    } catch (error) {
+      console.warn('Não foi possível obter a versão mais recente do WhatsApp Web:', error.message);
+    }
+  }
   const sock = makeWASocket({
+    ...(version ? { version } : {}),
     auth: state,
     logger: P({ level: 'silent' }),
     browser: ['Alignment Collector', 'Chrome', '1.0.0'],
