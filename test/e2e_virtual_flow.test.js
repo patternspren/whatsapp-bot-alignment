@@ -656,3 +656,26 @@ test('E2E: falha de sincronização avisa uma vez e mantém diagnóstico no log'
     assert.ok(bot.consoleErrors.some(line=>line.includes('Gemini HTTP 403')));
   } finally { bot.cleanup(); }
 });
+
+test('startBot usa a versão mais recente do WhatsApp Web retornada por fetchLatestWaWebVersion', async () => {
+  let receivedOpts = null;
+  const bot = bootVirtualBot({
+    baileysOverride: {
+      default: (opts) => {
+        receivedOpts = opts;
+        return { ev: { on() {} } };
+      },
+      useMultiFileAuthState: async () => ({ state: {}, saveCreds: () => {} }),
+      DisconnectReason: { loggedOut: 401 },
+      downloadMediaMessage: async () => Buffer.from(''),
+      generateWAMessageFromContent: () => ({ key: { id: 'x' }, message: {} }),
+      fetchLatestWaWebVersion: async () => ({ version: [2, 3000, 1057630035], isLatest: true })
+    }
+  });
+  try {
+    await bot.startBot();
+    assert.deepEqual(receivedOpts?.version, [2, 3000, 1057630035]);
+  } finally {
+    bot.cleanup();
+  }
+});
