@@ -36,6 +36,12 @@ test('correção exige campo e preserva sinal e decimal',()=>{
  assert.deepEqual(parseCorrection('axial vertical: -0.01'),[{key:'axial_vertical',value:'-0.01 mm'}]);
  assert.deepEqual(parseCorrection('axial vertical: -0.01',[{field:'Axial Vertical',caption:'-0.015 mm',visual:'-0.01 cm'}]).invalidFields,['axial vertical']);
  assert.deepEqual(parseCorrection('axial vertical: abc').invalidFields,['axial vertical']);
+ assert.deepEqual(parseCorrection('Vessel: Navegantes Pride\nReduction Gear No.2'),[
+   {key:'vessel',value:'Navegantes Pride'},{key:'equipment',value:'Reduction Gear No.2'}
+ ]);
+ const doubtful = parseCorrection('Vessel: Navegantes Pride\nSetor Sul', [], { vessel: 'não informado', equipment: 'não informado' });
+ assert.deepEqual(doubtful, [{key:'vessel',value:'Navegantes Pride'}]);
+ assert.equal(doubtful.ambiguousEquipmentLine, 'Setor Sul');
  assert.equal(isApproval('confirmo?'),false);
  assert.equal(isApproval('sim, correto'),true);
  assert.equal(isApproval('não, axial vertical: -0.01 mm'),false);

@@ -318,7 +318,7 @@ async function publishReview(sock, group, sessionId, proposal, options = {}) {
     await sock.sendMessage(group, {text:'A aba selecionada não está mais disponível. Marque o bot novamente para selecionar outra aba.'});
     return false;
   }
-  const { target: resolved, status, groupColumnAvailable } = await history.resolveRecordTarget(sheets, spreadsheetId, data, sessionId, tabTitle);
+  const { target: resolved, status, rows: resolvedRows, groupColumnAvailable } = await history.resolveRecordTarget(sheets, spreadsheetId, data, sessionId, tabTitle);
   if (!groupColumnAvailable) {
     await sock.sendMessage(group, {text:'A coluna U desta aba está ocupada por outro campo. Não gravei o alinhamento; verifique a estrutura da planilha.'});
     return false;
@@ -394,11 +394,33 @@ async function publishReview(sock, group, sessionId, proposal, options = {}) {
   let text;
   if (!target) {
     console.warn('Destino não identificado:', group, sessionId, lostExistingRow ? 'lost_existing_row' : status);
-    const destination = lostExistingRow
-      ? 'A linha existente deixou de ser identificável. Informe a embarcação, o equipamento e a data.'
-      : status === 'identity_missing'
-        ? 'Não consegui identificar a linha ainda. Informe a embarcação e o equipamento (ex.: “Vessel: Joe Griffin” e “Equipment / Tag: MCP”).'
+    const knownVessel = [mergedCurrent.vessel, data.vessel].find(history.isKnown) || '';
+    const knownEquipment = [mergedCurrent.equipment, data.equipment, mergedCurrent.class, data.class].find(history.isKnown) || '';
+    let destination;
+    if (lostExistingRow) {
+      destination = knownVessel && knownEquipment
+        ? `Identifiquei ${knownVessel} e ${knownEquipment}, mas não localizei uma linha correspondente na aba "${tabTitle.trim()}".`
+        : 'A linha existente deixou de ser identificável. Informe a embarcação, o equipamento e a data.';
+    } else if (status === 'identity_missing') {
+      if (knownVessel && !knownEquipment) {
+        destination = proposal.ambiguousEquipmentHint
+          ? `Identifiquei a embarcação (${knownVessel}), mas fiquei em dúvida sobre o equipamento (“${proposal.ambiguousEquipmentHint}”). Confirme informando apenas o equipamento no formato “Equipamento: ${proposal.ambiguousEquipmentHint}”.`
+          : `Identifiquei a embarcação (${knownVessel}), mas ainda falta o equipamento (ex.: “Equipamento: MCP 1”).`;
+      } else if (!knownVessel && knownEquipment) {
+        destination = `Identifiquei o equipamento (${knownEquipment}), mas ainda falta a embarcação (ex.: “Vessel: Navegantes Pride”).`;
+      } else {
+        destination = 'Não consegui identificar a linha ainda. Informe a embarcação e o equipamento (ex.: “Vessel: Joe Griffin” e “Equipamento: MCP 1”).';
+      }
+    } else if (status === 'ambiguous_target') {
+      const hasDate = history.isKnown(mergedCurrent.date || data.date);
+      destination = !hasDate && knownVessel && knownEquipment
+        ? `Identifiquei ${knownVessel} e ${knownEquipment}, mas há mais de uma linha para essa embarcação na aba "${tabTitle.trim()}". Informe a data completa (ex.: “Data: 22/11/2026”) para localizar a linha correta.`
+        : `Identifiquei ${[knownVessel, knownEquipment].filter(Boolean).join(' e ') || 'os dados'}, mas encontrei linhas conflitantes na aba "${tabTitle.trim()}"${resolvedRows?.length ? ` (linhas ${resolvedRows.join(', ')})` : ''}. Informe a embarcação, o equipamento e a data completa.`;
+    } else {
+      destination = knownVessel && knownEquipment
+        ? `Identifiquei ${knownVessel} e ${knownEquipment}, mas esses dados divergem da linha vinculada a esta sessão na aba "${tabTitle.trim()}". Marque o bot novamente se for outro alinhamento.`
         : 'A linha ainda não foi identificada com segurança. Informe a embarcação, o equipamento e a data completa.';
+    }
     text = [
       destination,
       missing.length ? 'Campos obrigatórios ainda pendentes:\n' + missing.map(f => `- ${f.label}`).join('\n') : '',
@@ -723,7 +745,14 @@ async function handleConfirmation(sock, msg, text, quotedId) {
   }
 
   try {
-    console.log('Atualização incremental recebida:', groupJid, sessionId, corrections.map(c => c.key).join(','));
+    console.log(
+      'Atualização incremental recebida:',
+      groupJid,
+      sessionId,
+      corrections.map(c => c.key).join(','),
+      `priorVessel=${history.isKnown(entry.data?.vessel)}`,
+      `priorEq=${history.isKnown(entry.data?.equipment) || history.isKnown(entry.data?.class)}`
+    );
     const schema = await history.getRecordSchema(sheets, spreadsheetId, entry.tabTitle);
     const allowed = new Set(schema.flatMap(column => column.mappedAs || []));
     if (allowed.has('class')) allowed.add('equipment');
@@ -737,10 +766,12 @@ async function handleConfirmation(sock, msg, text, quotedId) {
       !corrections.some(change => change.key === parseCorrection(`${conflict.field}: 0 mm`)[0]?.key)
     );
     const saved = await publishReview(sock, groupJid, sessionId, {
-      data: enrichedData, conflicts, missingUnits:(entry.missingUnits || []).filter(label => !corrections.some(change => foldText(label).replace(/ /g, '_') === change.key)), tabTitle: entry.tabTitle, groupName:entry.groupName, sourceVersion: entry.sourceVersion, startedAt: entry.startedAt, parentKey: key,
+      data: enrichedData,
+      ambiguousEquipmentHint: corrections.ambiguousEquipmentLine || '',
+      conflicts, missingUnits:(entry.missingUnits || []).filter(label => !corrections.some(change => foldText(label).replace(/ /g, '_') === change.key)), tabTitle: entry.tabTitle, groupName:entry.groupName, sourceVersion: entry.sourceVersion, startedAt: entry.startedAt, parentKey: key,
       vesselConfirmed: !corrections.some(change => change.key === 'vessel'),
       authorizedSender: entry.authorizedSender, attachmentPending: entry.attachmentPending,
-      requireExisting: Boolean(entry.target?.row || entry.requireExisting) && history.sameEquipment(enrichedData, entry.data)
+      requireExisting: entry.target?.row ? history.sameEquipment(enrichedData, entry.data) : Boolean(entry.requireExisting)
     }, { senderId: approverId, confirmationId: key });
     if (saved) {
       if (messageId) { markSeen(groupJid, messageId); saveSeenIds(); }
@@ -995,7 +1026,10 @@ async function handleMessageInternal(sock, msg, options = {}) {
       markSeen(groupJid, messageId);
       saveSeenIds();
     }
-    if (outcome !== 'ignorada') console.log('Coleta de alinhamento:', outcome, groupJid);
+    if (outcome !== 'ignorada') {
+      const snap = alignmentTracker?.snapshot?.()[groupJid];
+      console.log('Coleta de alinhamento:', outcome, groupJid, snap?.startedAt ? `startedAt=${snap.startedAt}` : '', snap?.messages ? `msgs=${snap.messages.length}` : '');
+    }
     if ((!options.replay || options.explicitMention) && outcome !== 'ignorada' && typeof alignmentTracker?.tick === 'function') {
       await alignmentTracker.tick(groupJid).catch((error) => {
         console.error('Falha ao sincronizar sessão imediatamente:', error.message);

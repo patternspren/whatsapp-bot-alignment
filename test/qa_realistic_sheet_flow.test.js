@@ -1272,3 +1272,114 @@ test('QA realista 7: typo Deborah Key pede confirmação DEBORAH KAY, lê foto P
     bot.cleanup();
   }
 });
+
+test('QA realista 8: mensagem de duas linhas às 21h35 preserva Vessel + Reduction Gear No.2, pede só equipamento quando houver dúvida e explica quando não há linha correspondente', async () => {
+  const group = 'pride-2135@g.us';
+  const participant = '5521988887777@s.whatsapp.net';
+  const ts = Math.floor(Date.now() / 1000);
+
+  // (a) Linha 2 inequívoca ("Vessel: Navegantes Pride\nReduction Gear No.2") preserva ambos e grava
+  const modelA = createRealisticModelSheet();
+  const botA = bootRealisticBot({
+    sheetModel: modelA,
+    fetchHandler: async (_url, options) => {
+      const prompt = JSON.parse(options.body).contents[0].parts[0].text;
+      if (prompt.includes('Extraia um registro')) {
+        return geminiJsonResponse({
+          records: [{ status: 'incomplete', vessel: null, equipment: null, fields: { date: { value: '22/11/2026', message: 1, quote: '22/11/2026' } } }]
+        });
+      }
+      return geminiJsonResponse({ decision: 'related' });
+    }
+  });
+  try {
+    await botA.handle({
+      key: { remoteJid: group, id: 'p-1', participant },
+      messageTimestamp: ts,
+      message: { extendedTextMessage: { text: '@bot alinhamento 22/11/2026', contextInfo: { mentionedJid: ['5511999990000@s.whatsapp.net'] } } }
+    });
+    assert.equal(modelA.rows.length, 2);
+    assert.match(botA.sentMessages.at(-1).text, /Informe a embarcação e o equipamento/);
+
+    await botA.handle({
+      key: { remoteJid: group, id: 'p-2', participant },
+      messageTimestamp: ts + 5,
+      message: { conversation: 'Vessel: Navegantes Pride\nReduction Gear No.2' }
+    });
+    assert.equal(modelA.rows.length, 3);
+    assert.equal(modelA.cell(3, 0), 'Navegantes Pride');
+    assert.equal(modelA.cell(3, 1), 'Reduction Gear No.2');
+    assert.match(botA.sentMessages.at(-1).text, /Dados recebidos gravados na nova linha 3/);
+  } finally {
+    botA.cleanup();
+  }
+
+  // (b) Linha 2 duvidosa ("Vessel: Navegantes Pride\nSetor Sul") preserva embarcação e pede confirmação SÓ do equipamento
+  const modelB = createRealisticModelSheet();
+  const botB = bootRealisticBot({
+    sheetModel: modelB,
+    fetchHandler: async (_url, options) => {
+      const prompt = JSON.parse(options.body).contents[0].parts[0].text;
+      if (prompt.includes('Extraia um registro')) {
+        return geminiJsonResponse({ records: [{ status: 'incomplete', vessel: null, equipment: null, fields: {} }] });
+      }
+      return geminiJsonResponse({ decision: 'related' });
+    }
+  });
+  try {
+    await botB.handle({
+      key: { remoteJid: group, id: 'q-1', participant },
+      messageTimestamp: ts,
+      message: { extendedTextMessage: { text: '@bot alinhamento finalizado', contextInfo: { mentionedJid: ['5511999990000@s.whatsapp.net'] } } }
+    });
+    await botB.handle({
+      key: { remoteJid: group, id: 'q-2', participant },
+      messageTimestamp: ts + 5,
+      message: { conversation: 'Vessel: Navegantes Pride\nSetor Sul' }
+    });
+    assert.equal(modelB.rows.length, 2);
+    assert.match(botB.sentMessages.at(-1).text, /Identifiquei a embarcação \(Navegantes Pride\), mas fiquei em dúvida sobre o equipamento \(“Setor Sul”\)/);
+    assert.doesNotMatch(botB.sentMessages.at(-1).text, /Informe a embarcação e o equipamento/);
+  } finally {
+    botB.cleanup();
+  }
+
+  // (c) Ambos reconhecidos, mas a planilha exige linha existente e não possui linha para Reduction Gear No.2
+  const modelC = createRealisticModelSheet([['Navegantes Pride', 'MCP 1', 'Propulsion Engine', 'CAT', '3606', '10/01/2026']]);
+  const botC = bootRealisticBot({
+    sheetModel: modelC,
+    fetchHandler: async (_url, options) => {
+      const prompt = JSON.parse(options.body).contents[0].parts[0].text;
+      if (prompt.includes('Extraia um registro')) {
+        return geminiJsonResponse({
+          records: [{
+            status: 'incomplete',
+            vessel: { value: 'Navegantes Pride', message: 1, quote: 'Navegantes Pride' },
+            equipment: { value: 'MCP 1', message: 1, quote: 'MCP 1' },
+            fields: { date: { value: '10/01/2026', message: 1, quote: '10/01/2026' } }
+          }]
+        });
+      }
+      return geminiJsonResponse({ decision: 'related' });
+    }
+  });
+  try {
+    await botC.handle({
+      key: { remoteJid: group, id: 'r-1', participant },
+      messageTimestamp: ts,
+      message: { extendedTextMessage: { text: '@bot Navegantes Pride MCP 1 10/01/2026', contextInfo: { mentionedJid: ['5511999990000@s.whatsapp.net'] } } }
+    });
+    assert.equal(modelC.rows.length, 3);
+    // Simula remoção da linha na planilha antes da complementação com os dois campos
+    modelC.rows.splice(2, 1);
+    await botC.handle({
+      key: { remoteJid: group, id: 'r-2', participant },
+      messageTimestamp: ts + 5,
+      message: { conversation: 'Vessel: Navegantes Pride\nMCP 1' }
+    });
+    assert.equal(modelC.rows.length, 2);
+    assert.match(botC.sentMessages.at(-1).text, /Identifiquei Navegantes Pride e MCP 1, mas não localizei uma linha correspondente na aba "Modelo alinhamento"/);
+  } finally {
+    botC.cleanup();
+  }
+});
