@@ -312,6 +312,9 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
       }
       if (!validTitles.has(base)) validTitles.set(base, col.title);
     }
+    const pass1Fields = [...new Set(records.flatMap(r => (Array.isArray(r?.facts) ? r.facts : []).map(f => String(f?.field || '').trim()).filter(Boolean)))];
+    let visualCompatible = 'skipped';
+    let visualFields = [];
     // A legenda da pessoa e a tela são fontes independentes. Para toda imagem, aciona
     // o leitor dedicado da tela quando houver medições na legenda (validação cruzada)
     // ou quando as 4 medições ainda não tiverem sido extraídas na primeira passada.
@@ -360,6 +363,8 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
             const match = String(value).trim().match(/^([+-]?\d+(?:[.,]\d+)?)(?:\s*(?:mm|cm|µm|μm|um|mils?|in|pol))?$/i);
             return match ? match[1].replace(',', '.') : null;
           };
+          visualCompatible = Boolean(visual?.compatible);
+          visualFields = Object.entries(visual?.values || {}).filter(([, val]) => parseNumText(val) !== null).map(([k]) => k);
           const number = value => {
             const textNum = parseNumText(value);
             return textNum === null ? null : Number(textNum);
@@ -409,6 +414,7 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
             }
           }
         } catch (error) {
+          visualCompatible = 'error';
           for (const [title, item] of labeled) {
             disagreements.push({ field: title, caption: [item.raw, item.unit].filter(Boolean).join(' '), visual: null });
           }
@@ -475,7 +481,8 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
         console.warn('Leitura complementar de GAP indisponível:', error.message);
       }
     }
-    return records
+    const keptFieldsSet = new Set();
+    const formatted = records
       .map(record => {
         const eq = typeof record?.equipment === 'string' ? record.equipment.trim() : '';
         const facts = (Array.isArray(record?.facts) ? record.facts : []).flatMap(fact => {
@@ -489,6 +496,7 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
           if (/virabrequim|pre.?gap|inicial|antes/.test(field)) return [];
           const column = validTitles.get(field) || (/^(?:gap final|coupling gap final)$/.test(field)
             ? validTitles.get('coupling gap') : null);
+          if (column) keptFieldsSet.add(column);
           return column ? [`${column}: ${fact.value} (fonte: ${fact.evidence})`] : [];
         });
         const disagreements = Array.isArray(record?.disagreements) ? record.disagreements : [];
@@ -502,6 +510,14 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
         ].filter(Boolean);
         return lines.join('\n');
       }).filter(Boolean).join('\n\n--- OUTRO EQUIPAMENTO ---\n\n');
+    console.log('Diagnóstico leitura anexo:', JSON.stringify({
+      model: mediaModel || 'default',
+      pass1Fields,
+      visualCompatible,
+      visualFields,
+      keptFields: [...keptFieldsSet]
+    }));
+    return formatted;
   }
   async function classify(previousMessages, currentMessage) {
     const transcript = [...previousMessages, currentMessage].map((message, index) => ({
@@ -552,7 +568,7 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
       sender: message.sender,
       text: String(message.text || '').replace(/^DIVERGENCIA_MEDICAO:.*$/gm, '[Medição divergente aguardando confirmação]')
     }));
-    const result = await geminiJson(apiKey, [
+    const fullPrompt = [
       'Extraia um registro de alinhamento POR equipamento distinto. Responda JSON {"records":[{"status":"ready|ambiguous|incomplete","vessel":{"value":"texto literal","message":1,"quote":"trecho literal"},"suggested_vessel":"nome exato na Masterlist/Taxonomia caso vessel tenha erro de digitação ou apelido, senão null","equipment":{"value":"texto literal","message":1,"quote":"trecho literal"},"fields":{"equipment_class":null,"maker":null,"model":null,"stationary_equipment_class":null,"stationary_maker":null,"stationary_model":null,"date":null,"motivation":null,"executor":null,"method":null,"axial_vertical":null,"axial_horizontal":null,"radial_vertical":null,"radial_horizontal":null,"coupling_gap":null,"standard":null,"axial_tolerance":null,"radial_tolerance":null,"coupling_gap_tolerance":null,"document":null,"measurement_unit":null,"axial_vertical_before":null,"axial_horizontal_before":null,"radial_vertical_before":null,"radial_horizontal_before":null}}]}.',
       'Use o título do grupo como evidência contextual da embarcação. Use a configuração online (masterlist, taxonomia, glossário e combinações) para reconhecer nomes alternativos; se o nome da embarcação na mensagem tiver erro de digitação ou abreviação em relação à Masterlist/Taxonomia, mantenha vessel.value literal da mensagem e informe o nome oficial da planilha em suggested_vessel. equipment é a identificação do conjunto alinhado, não uma classe genérica.',
       'Compare a conversa com os cabeçalhos reais da planilha a seguir. Mapeie apenas para campos que existam nesses cabeçalhos e respeite o grupo dos títulos repetidos. Cabeçalhos sem correspondência permanecem sem informação.',
@@ -564,7 +580,18 @@ function makeGeminiFunctions({ apiKey, model, attachmentModel, onExtract, config
       'CONFIGURAÇÃO ONLINE (referência para identificar valores canônicos; nunca invente): ' + await configContext(),
       'CABEÇALHOS E GRUPOS DA PLANILHA: ' + JSON.stringify(await getRecordSchema()),
       'MENSAGENS: ' + JSON.stringify(transcript)
-    ].join('\n'), model);
+    ].join('\n');
+    const t0 = Date.now();
+    const result = await geminiJson(apiKey, fullPrompt, model);
+    const rawRecords = (Array.isArray(result?.records) ? result.records : [result]).filter(Boolean);
+    console.log('Diagnóstico extração Gemini:', JSON.stringify({
+      model: model || 'default',
+      promptChars: fullPrompt.length,
+      durationMs: Date.now() - t0,
+      startedAt: session.startedAt || '',
+      msgCount: transcript.length,
+      statuses: rawRecords.map(r => `${r.status || 'none'}(v=${Boolean(r.vessel?.value)},e=${Boolean(r.equipment?.value)})`)
+    }));
     return onExtract(session, reason, result, transcript);
   }
 

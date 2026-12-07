@@ -194,7 +194,6 @@ function resolveClassFromGlossary(rawEq, glossaryByTax) {
   if (!isKnownValue(rawEq) || !glossaryByTax.size) return '';
   const eqNorm = norm(rawEq);
   const eqNum = detectNumber(eqNorm);
-  const eqSide = detectSide(eqNorm);
   const eqBaseNoNum = eqNorm.replace(/\b(?:no\.?\s*|#\s*)?0*\d+\b/g, ' ').replace(/\b(?:bombordo|portside|port|bb|boreste|starboard|stbd|be|vante|forward|fwd|re|aft)\b/g, ' ').replace(/\s+/g, ' ').trim();
 
   let matches = [...glossaryByTax.entries()].filter(([taxNorm, entry]) => {
@@ -204,12 +203,10 @@ function resolveClassFromGlossary(rawEq, glossaryByTax) {
     return entry.terms.some(term => containsTerm(eqNorm, term) || (eqBaseNoNum && containsTerm(eqBaseNoNum, term)));
   });
   if (!matches.length) return '';
+  // Sem correspondência na Taxonomia da embarcação, usa número explícito mas não presume que bombordo/boreste equivale a No.1/No.2.
   if (eqNum) {
     const byNum = matches.filter(([taxNorm]) => new RegExp(`\\b(?:no\\.?\\s*|#\\s*)0*${eqNum}\\b`).test(taxNorm));
     if (byNum.length) matches = byNum;
-  } else if (eqSide) {
-    const bySide = matches.filter(([, entry]) => detectSide(norm(entry.bordo)) === eqSide);
-    if (bySide.length) matches = bySide;
   }
   return matches.length === 1 ? matches[0][1].rawTax : '';
 }

@@ -135,15 +135,32 @@ function createConfirmations(file) {
 
 const stripMentions = text => String(text || '').replace(/@\d+\b/g, '').trim();
 
+const UNAMBIGUOUS_EQUIPMENT_RE = /^(?:(?:mcp|dg|mca|btt|stt|sdt|fifi)(?:\s*(?:no\.?\s*|#\s*)?0*\d+|\s+(?:de\s+)?(?:bombordo|boreste|portside|port|starboard|stbd|bb|be|vante|r[eé]))?|(?:propulsion\s+engine|main\s+(?:propulsion\s+)?(?:engine|elect\.?\s*motor|generator)|aux(?:iliary)?\.?\s*generator|diesel\s+(?:generator|gerador)|gerador\s+(?:diesel|principal|auxiliar|de\s+eixo)|shaft\s+(?:generator|gen)|reduction\s+gear|gearbox|caixa\s+redutora(?:\s+da\s+fifi)?|motor\s+(?:de\s+propuls[aã]o(?:\s+principal)?|principal|auxiliar|el[eé]trico(?:\s+(?:de\s+propuls[aã]o|fifi|z-?drive))?)|linha\s+de\s+eixo|bomba\s+fifi|fifi\s+pump|bevel(?:\s+gear)?|z-?drive)(?:\s*(?:,\s*[a-z.\s]+)?(?:\s*(?:no\.?\s*|#\s*)?0*\d+)?(?:\s+(?:de\s+)?(?:bombordo|boreste|portside|port|starboard|stbd|bb|be|vante|r[eé]))?)?)$/i;
+
+const isKnownField = value => !['', 'nao informado', 'desconhecido'].includes(fold(value));
+
+function isUnambiguousEquipmentLine(line) {
+  const clean = String(line || '').trim();
+  if (!clean || clean.length > 80 || /[?=:]/.test(clean)) return false;
+  if (/^(?:favor|alinhamento|relat[oó]rio|segue|veja|ola|ol[aá]|bom\s+dia|boa\s+tarde|boa\s+noite)\b/i.test(clean)) return false;
+  return UNAMBIGUOUS_EQUIPMENT_RE.test(clean);
+}
+
 function parseCorrection(text, conflicts = [], data = {}) {
   const corrections = [];
   const unknownFields = [];
   const invalidFields = [];
+  const unlabeledLines = [];
   const source = stripMentions(text);
   const labels = [...new Set(Object.keys(FIELDS).sort((a,b) => b.length-a.length))];
-  for (const line of source.split(/\r?\n/)) {
-    const match = line.trim().match(/^([^:=]+)\s*[:=]\s*(.+?)\s*$/);
-    if (!match) continue;
+  for (const rawLine of source.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const match = trimmed.match(/^([^:=]+)\s*[:=]\s*(.+?)\s*$/);
+    if (!match) {
+      unlabeledLines.push(trimmed);
+      continue;
+    }
     const label = fold(match[1]);
     const baseLabel = label.replace(/\s+\([^)]*\)$/, '');
     const group = label.match(/\(([^)]*)\)$/)?.[1] || '';
@@ -189,6 +206,17 @@ function parseCorrection(text, conflicts = [], data = {}) {
     const bare = source.trim().match(/^(?:é|e|o correto é|correto é|valor correto é|fica em)?\s*([+-]?\d+(?:[.,]\d+)?)\s*(mm|cm|µm|μm|um|mils?|in|pol)[.!]?$/i);
     if (key && bare) corrections.push({key, value:`${bare[1].replace(',', '.')} ${bare[2].toLowerCase()}`});
   }
+  let ambiguousEquipmentLine = '';
+  const hasEquipmentCorrection = corrections.some(c => c.key === 'equipment' || c.key === 'class');
+  const equipmentMissingInContext = data && Object.keys(data).length > 0 && !isKnownField(data.equipment) && !isKnownField(data.class);
+  if (!hasEquipmentCorrection && unlabeledLines.length > 0 && (corrections.some(c => c.key === 'vessel') || equipmentMissingInContext)) {
+    const candidateLines = unlabeledLines.filter(line => !isApproval(line));
+    if (candidateLines.length === 1 && isUnambiguousEquipmentLine(candidateLines[0])) {
+      corrections.push({ key: 'equipment', value: candidateLines[0] });
+    } else if (candidateLines.length > 0 && corrections.some(c => c.key === 'vessel') && !isKnownField(data?.equipment) && !isKnownField(data?.class)) {
+      ambiguousEquipmentLine = candidateLines.join(' / ');
+    }
+  }
   const seen = new Set();
   const result = corrections.filter(change => {
     if (seen.has(change.key)) return false;
@@ -197,6 +225,7 @@ function parseCorrection(text, conflicts = [], data = {}) {
   });
   Object.defineProperty(result, 'unknownFields', {value:unknownFields});
   Object.defineProperty(result, 'invalidFields', {value:invalidFields});
+  Object.defineProperty(result, 'ambiguousEquipmentLine', {value:ambiguousEquipmentLine});
   return result;
 }
 

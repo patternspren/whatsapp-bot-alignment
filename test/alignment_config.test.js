@@ -61,9 +61,18 @@ test('findVesselCandidate sugere embarcação da Masterlist/Taxonomia com typo o
   assert.deepEqual(findVesselCandidate('Pride', config), { status: 'suggested', canonical: 'NAVEGANTES PRIDE', source: 'token' });
   assert.deepEqual(findVesselCandidate('Santos', config), { status: 'unknown' });
 
-  // Glossário funciona de forma independente mesmo quando a embarcação não está na Taxonomia
+  // Glossário funciona de forma independente com número explícito, mas não presume que bombordo equivale a No.1/No.2 sem Taxonomia do navio
   const fallback = enrichFromConfig({ vessel: 'Navio Novo', equipment: 'MCP 01' }, config);
   assert.equal(fallback.class, 'Propulsion Engine No.1');
   assert.equal(fallback.maker, undefined);
+  const noSidePresumption = enrichFromConfig({ vessel: 'NAVEGANTES PRIDE', equipment: 'Caixa redutora de bombordo' }, {
+    ...config,
+    glossary: [
+      ...config.glossary,
+      { taxonomia: 'Reduction Gear No.1', 'possiveis nomes': 'caixa redutora; gearbox', bordo: 'bombordo; portside' },
+      { taxonomia: 'Reduction Gear No.2', 'possiveis nomes': 'caixa redutora; gearbox', bordo: 'boreste; starboard' }
+    ]
+  });
+  assert.equal(noSidePresumption.class, undefined);
 });
 
