@@ -1099,3 +1099,176 @@ test('QA realista 6: restrição opcional de remetente e diagnóstico claro para
     botB.cleanup();
   }
 });
+
+test('QA realista 7: typo Deborah Key pede confirmação DEBORAH KAY, lê foto PRUFTECHNIK, enriquece via Taxonomia/Glossário e grava na aba MCP - SHAFT sem Equipment / Tag', async () => {
+  const rows = [
+    ['Drive Machine', '', '', '', 'Historico de alinhamento', '', '', '', '', '', '', '', '', 'Coupling', 'Maquina Estacionária', '', '', 'Reference'],
+    ['Vessel', 'Equipment Class', 'Maker', 'Model', 'Data', 'Motivação', 'Executor', 'Método', 'Axial Vertical', 'Axial Horizontal', 'Radial Vertical', 'Radial Horizontal', 'Coupling GAP', 'Maker/Model', 'Equipment Class', 'Maker', 'Model', 'Document', 'Comments', 'Grupo - Whatsapp'],
+    ['DEBORAH KAY', 'Propulsion Engine No.1', 'CATERPILLAR INC.', '3608', '16/11/2023', 'docagem', 'Navship', 'laser', '-0.02 mm', '-0.02 mm', '-0.02 mm', '-0.45 mm', '120 mm', '', '', '', '', '', '', 'Sr Alinhamento - Comissionamento'],
+    ['DEBORAH KAY', 'Propulsion Engine No.2', 'CATERPILLAR INC.', '3608', '03/09/2017', 'docagem', 'Navship', 'laser', '0.05 mm', '-0.07 mm', '-0.02 mm', '0.145 mm', '120 mm', '', '', '', '', '', '', 'Sr Alinhamento - Comissionamento']
+  ];
+  const colToIndex = col => [...col].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1;
+  const configTabs = {
+    Taxonomia: [
+      ['Vessel', 'Equipment Class', 'Maker', 'Model'],
+      ['DEBORAH KAY', 'Propulsion Engine No.1', 'CATERPILLAR INC.', '3608'],
+      ['DEBORAH KAY', 'Propulsion Engine No.2', 'CATERPILLAR INC.', '3608']
+    ],
+    Glossario: [
+      ['Taxonomia', 'Possiveis nomes', 'bordo'],
+      ['Propulsion Engine No.1', 'MCP; motor de propulsão', 'bombordo; portside'],
+      ['Propulsion Engine No.2', 'MCP; motor de propulsão', 'boreste; starboard']
+    ],
+    'Configurações': [['Maquina a ser alinhada / Drive Machine', 'Maquina estacionária'], ['MCP', 'Linha de eixo']],
+    Masterlist: [['Nome', 'Operação'], ['DEBORAH KAY', 'AHTS']]
+  };
+  const sheets = {
+    spreadsheets: {
+      get: async ({ spreadsheetId }) => ({
+        data: {
+          sheets: spreadsheetId === 'config-id'
+            ? Object.keys(configTabs).map(title => ({ properties: { title } }))
+            : [{ properties: { title: 'MCP - SHAFT' } }, { properties: { title: 'GEARBOX - SHAFT GEN' } }]
+        }
+      }),
+      values: {
+        get: async ({ spreadsheetId, range }) => {
+          if (spreadsheetId === 'config-id') {
+            const tab = range.match(/^'([^']+)'!/)?.[1];
+            return { data: { values: configTabs[tab] || [] } };
+          }
+          return { data: { values: range.endsWith('ZZ2') ? rows.slice(0, 2) : rows.map(r => [...r]) } };
+        },
+        append: async ({ requestBody }) => {
+          rows.push([...requestBody.values[0]]);
+          return { data: { updates: { updatedRange: `'MCP - SHAFT'!A${rows.length}:T${rows.length}` } } };
+        },
+        batchUpdate: async ({ requestBody }) => {
+          for (const item of requestBody.data) {
+            const m = item.range.match(/!([A-Z]+)(\d+)$/);
+            const r = Number(m[2]) - 1, c = colToIndex(m[1]);
+            while (rows[r].length <= c) rows[r].push('');
+            rows[r][c] = item.values[0][0];
+          }
+          return { data: {} };
+        }
+      }
+    }
+  };
+  const model = { sheets, rows, state: { writes: [] }, cell: (r, c) => rows[r - 1]?.[c] };
+  const bot = bootRealisticBot({
+    sheetModel: model,
+    autoSelect: false,
+    downloadMediaMessageOverride: async () => Buffer.from('fake-pruftechnik-jpg'),
+    fetchHandler: async (_url, options) => {
+      const prompt = JSON.parse(options.body).contents[0].parts[0].text;
+      if (prompt.includes('Leia SOMENTE a imagem anexada')) {
+        return geminiJsonResponse({
+          compatible: true,
+          unit: 'mm',
+          values: { 'Axial Vertical': '0.03', 'Radial Vertical': '-0.07', 'Axial Horizontal': '0.00', 'Radial Horizontal': '-0.02' }
+        });
+      }
+      if (prompt.includes('Leia o documento inteiro')) {
+        return geminiJsonResponse({
+          records: [{
+            vessel: 'Deborah Key',
+            equipment: 'MCP 01',
+            facts: [
+              { field: 'Data', value: '22/11/2026', evidence: 'data: 22/11/2026' },
+              { field: 'Método', value: 'laser', evidence: 'Metodo: laser' },
+              { field: 'Executor', value: 'navship', evidence: 'executor: navship' },
+              { field: 'Motivação', value: 'falha no acoplamento', evidence: 'motivação: falha no acoplamento' }
+            ]
+          }]
+        });
+      }
+      if (prompt.includes('Extraia um registro')) {
+        return geminiJsonResponse({
+          records: [{
+            status: 'incomplete',
+            vessel: { value: 'Deborah Key', message: 1, quote: 'Deborah Key' },
+            suggested_vessel: 'DEBORAH KAY',
+            equipment: { value: 'MCP 01', message: 1, quote: 'MCP 01' },
+            fields: {
+              date: { value: '22/11/2026', message: 1, quote: 'data: 22/11/2026' },
+              method: { value: 'laser', message: 1, quote: 'Metodo: laser' },
+              executor: { value: 'navship', message: 1, quote: 'executor: navship' },
+              motivation: { value: 'falha no acoplamento', message: 1, quote: 'motivação: falha no acoplamento' }
+            }
+          }]
+        });
+      }
+      return geminiJsonResponse({ decision: 'related' });
+    }
+  });
+  bot.sock.groupMetadata = async () => ({ subject: 'Sr Alinhamento - Comissionamento' });
+  const group = 'deborah@g.us';
+  const participant = '5521977778888@s.whatsapp.net';
+  const ts = Math.floor(Date.now() / 1000);
+  try {
+    await bot.handle({
+      key: { remoteJid: group, id: 'd-1', participant },
+      messageTimestamp: ts,
+      message: {
+        imageMessage: {
+          mimetype: 'image/jpeg',
+          caption: '@bot favor notar dados de alinhamento do MCP 01 do Deborah Key\ndata: 22/11/2026\nMetodo: laser\nexecutor: navship\nmotivação: falha no acoplamento',
+          contextInfo: { mentionedJid: ['5511999990000@s.whatsapp.net'] }
+        }
+      }
+    });
+    // 1. Antes de gravar ou escolher aba, pergunta se quis dizer DEBORAH KAY
+    assert.equal(rows.length, 4);
+    assert.match(bot.sentMessages.at(-1).text, /Não encontrei "Deborah Key".*Você quis dizer \*DEBORAH KAY\*/s);
+
+    // 2. Usuário responde "sim" sem citação -> bot segue para escolha da aba
+    await bot.handle({
+      key: { remoteJid: group, id: 'd-2', participant },
+      messageTimestamp: ts + 5,
+      message: { conversation: 'sim' }
+    });
+    assert.equal(rows.length, 4);
+    assert.ok(bot.sentMessages.some(m => /Escolha a aba para DEBORAH KAY/.test(m.text || '')));
+
+    // 3. Usuário responde "1" sem citação -> grava nova linha 5 com Taxonomia + 4 medições da foto
+    await bot.handle({
+      key: { remoteJid: group, id: 'd-3', participant },
+      messageTimestamp: ts + 10,
+      message: { conversation: '1' }
+    });
+    assert.equal(rows.length, 5);
+    assert.equal(rows[4][0], 'DEBORAH KAY');
+    assert.equal(rows[4][1], 'Propulsion Engine No.1');
+    assert.equal(rows[4][2], 'CATERPILLAR INC.');
+    assert.equal(rows[4][3], '3608');
+    assert.equal(rows[4][4], '22/11/2026');
+    assert.equal(rows[4][5], 'falha no acoplamento');
+    assert.equal(rows[4][6], 'navship');
+    assert.equal(rows[4][7], 'laser');
+    assert.equal(rows[4][8], '0.03 mm');
+    assert.equal(rows[4][9], '0.00 mm');
+    assert.equal(rows[4][10], '-0.07 mm');
+    assert.equal(rows[4][11], '-0.02 mm');
+    assert.equal(rows[4][19], 'Sr Alinhamento - Comissionamento');
+    assert.match(bot.sentMessages.at(-1).text, /Dados recebidos gravados na nova linha 5 da aba "MCP - SHAFT"/);
+    assert.match(bot.sentMessages.at(-1).text, /Coupling GAP/);
+    assert.doesNotMatch(bot.sentMessages.at(-1).text, /Axial Vertical/);
+
+    // 4. Usuário completa Coupling gap sem unidade "mm" e sem citação -> atualiza mesma linha 5 e encerra
+    await bot.handle({
+      key: { remoteJid: group, id: 'd-4', participant },
+      messageTimestamp: ts + 15,
+      message: { conversation: 'Coupling gap: 0.45' }
+    });
+    assert.equal(rows.length, 5);
+    assert.equal(rows[4][12], '0.45 mm');
+    assert.match(bot.sentMessages.at(-1).text, /Dados atualizados na linha 5 da aba "MCP - SHAFT"/);
+    assert.match(bot.sentMessages.at(-1).text, /Todos os campos obrigatórios foram preenchidos!/);
+    // Linhas históricas 3 e 4 intactas
+    assert.equal(rows[2][4], '16/11/2023');
+    assert.equal(rows[3][4], '03/09/2017');
+  } finally {
+    bot.cleanup();
+  }
+});
