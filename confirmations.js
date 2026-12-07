@@ -72,10 +72,14 @@ function createConfirmations(file) {
       save();
     },
     lookup(group, quotedId) {
-      return Object.entries(state).find(([,v]) => v.group===group && (v.messageId===quotedId || v.messageIds?.includes(quotedId)) && ['sent','selected','answered','superseded'].includes(v.status)) || null;
+      return Object.entries(state).find(([,v]) => v.group===group && (v.messageId===quotedId || v.messageIds?.includes(quotedId)) && ['sent','selected','confirmed','answered','superseded'].includes(v.status)) || null;
     },
     selection(group, sessionId) {
       return Object.entries(state).filter(([,v]) => v.group === group && v.sessionId === sessionId && v.kind === 'tab-selection' && v.status !== 'superseded')
+        .sort((a,b) => (b[1].createdAt || 0) - (a[1].createdAt || 0))[0] || null;
+    },
+    vesselCheck(group, sessionId) {
+      return Object.entries(state).filter(([,v]) => v.group === group && v.sessionId === sessionId && v.kind === 'vessel-confirmation' && v.status !== 'superseded')
         .sort((a,b) => (b[1].createdAt || 0) - (a[1].createdAt || 0))[0] || null;
     },
     get(key) { return state[key] || null; },
@@ -87,6 +91,11 @@ function createConfirmations(file) {
       Object.assign(state[key], proposal);
       save();
     },
+    refreshVesselCheck(key, proposal) {
+      if (state[key]?.kind !== 'vessel-confirmation' || state[key].status !== 'sent') return;
+      Object.assign(state[key], proposal);
+      save();
+    },
     choose(key, tabTitle) {
       if (!state[key] || state[key].kind !== 'tab-selection' || state[key].status !== 'sent' || !state[key].tabs.includes(tabTitle)) return false;
       state[key].tabTitle = tabTitle;
@@ -94,12 +103,23 @@ function createConfirmations(file) {
       save();
       return true;
     },
+    confirmVessel(key, confirmedVessel) {
+      if (!state[key] || state[key].kind !== 'vessel-confirmation' || state[key].status !== 'sent' || !confirmedVessel) return false;
+      state[key].confirmedVessel = confirmedVessel;
+      state[key].status = 'confirmed';
+      save();
+      return true;
+    },
     latestOpen(group) {
-      return Object.values(state).filter(v => v.group === group && v.kind !== 'tab-selection' && v.status === 'sent' &&
+      return Object.values(state).filter(v => v.group === group && v.kind !== 'tab-selection' && v.kind !== 'vessel-confirmation' && v.status === 'sent' &&
         (!v.createdAt || Date.now() - v.createdAt <= 24 * 60 * 60 * 1000)).sort((a,b) => (b.createdAt || 0) - (a.createdAt || 0));
     },
     openSelections(group) {
       return Object.entries(state).filter(([,v]) => v.group === group && v.kind === 'tab-selection' && v.status === 'sent' &&
+        (!v.createdAt || Date.now() - v.createdAt <= 24 * 60 * 60 * 1000)).sort((a,b) => (b[1].createdAt || 0) - (a[1].createdAt || 0));
+    },
+    openVesselChecks(group) {
+      return Object.entries(state).filter(([,v]) => v.group === group && v.kind === 'vessel-confirmation' && v.status === 'sent' &&
         (!v.createdAt || Date.now() - v.createdAt <= 24 * 60 * 60 * 1000)).sort((a,b) => (b[1].createdAt || 0) - (a[1].createdAt || 0));
     },
     done(key, responseId, status='answered', approvedBy='') {

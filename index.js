@@ -115,8 +115,9 @@ let getAlignmentConfig = async () => ({});
 const CONFIG_TTL_MS = 30 * 60 * 1000;
 const groupTitleCache = new Map();
 const { createConfirmations, parseCorrection, isApproval } = require('./confirmations');
-const { enrichFromConfig: rawEnrichFromConfig } = require('./alignment_config');
+const { enrichFromConfig: rawEnrichFromConfig, findVesselCandidate: rawFindVesselCandidate } = require('./alignment_config');
 const defaultEnrichFromConfig = typeof rawEnrichFromConfig === 'function' ? rawEnrichFromConfig : (data => data);
+const defaultFindVesselCandidate = typeof rawFindVesselCandidate === 'function' ? rawFindVesselCandidate : (() => ({ status: 'unknown' }));
 const history = require('./alignment_history');
 const notificationStates = new Set();
 const confirmations = createConfirmations(path.join(__dirname, 'alignment-confirmations.json'));
@@ -237,7 +238,40 @@ function getMissingRequiredFields(effectiveData, conflicts = []) {
 }
 
 async function publishReview(sock, group, sessionId, proposal, options = {}) {
-  const { data, conflicts = [] } = proposal;
+  let data = { ...proposal.data };
+  const { conflicts = [] } = proposal;
+  const config = getAlignmentConfig ? await getAlignmentConfig().catch(() => null) : null;
+  const vesselCheck = confirmations.vesselCheck?.(group, sessionId) || null;
+  if (vesselCheck?.[1].status === 'confirmed' && !proposal.vesselConfirmed) {
+    data = defaultEnrichFromConfig({ ...data, vessel: vesselCheck[1].confirmedVessel }, config);
+    proposal = { ...proposal, data, vesselConfirmed: true };
+  } else if (!proposal.vesselConfirmed && history.isKnown(data.vessel)) {
+    if (vesselCheck?.[1].status === 'sent') {
+      confirmations.refreshVesselCheck?.(vesselCheck[0], { proposal: { ...proposal, data }, data, conflicts });
+      return true;
+    }
+    const vesselMatch = defaultFindVesselCandidate(data.vessel, config, proposal.suggestedVessel);
+    if (vesselMatch.status === 'suggested' && sock) {
+      const text = `Não encontrei "${data.vessel}" exatamente na Masterlist. Você quis dizer *${vesselMatch.canonical}*?\nResponda *sim* para confirmar, *não* para manter "${data.vessel}", ou informe o nome correto (ex.: “Vessel: ${vesselMatch.canonical}”).`;
+      const prompt = confirmations.prepare(group, sessionId, {
+        kind: 'vessel-confirmation',
+        originalVessel: data.vessel,
+        suggestedVessel: vesselMatch.canonical,
+        proposal: { ...proposal, data },
+        data,
+        conflicts,
+        authorizedSender: proposal.authorizedSender,
+        text
+      });
+      if (!prompt) return true;
+      try {
+        const sent = await sock.sendMessage(group, { text: prompt.text });
+        if (!sent?.key?.id) throw new Error('Confirmação de embarcação sem identificador');
+        confirmations.sent(prompt.key, sent.key.id);
+        return true;
+      } catch { return false; }
+    }
+  }
   let selection = confirmations.selection(group, sessionId);
   let tabTitle = proposal.tabTitle || (selection?.[1].status === 'selected' ? selection[1].tabTitle : '');
   if (!tabTitle) {
@@ -359,6 +393,7 @@ async function publishReview(sock, group, sessionId, proposal, options = {}) {
 
   let text;
   if (!target) {
+    console.warn('Destino não identificado:', group, sessionId, lostExistingRow ? 'lost_existing_row' : status);
     const destination = lostExistingRow
       ? 'A linha existente deixou de ser identificável. Informe a embarcação, o equipamento e a data.'
       : status === 'identity_missing'
@@ -531,7 +566,7 @@ if (geminiEnabled) {
         const lastFailedIdx = session.messages.findLastIndex(m => /\[Leitura do anexo indisponível/.test(m.text));
         const lastReadIdx = session.messages.findLastIndex(m => /Conteúdo lido do anexo:/.test(m.text));
         const sent = await publishReview(activeSock, session.group, sessionId, {
-          data: enrichedData, conflicts, missingUnits:[...missingUnits], sourceVersion, startedAt:session.startedAt, contextText:session.messages.map(m => m.text || '').join('\n'),
+          data: enrichedData, suggestedVessel: checked.suggestedVessel || '', conflicts, missingUnits:[...missingUnits], sourceVersion, startedAt:session.startedAt, contextText:session.messages.map(m => m.text || '').join('\n'),
           groupName: [...session.messages].reverse().find(m => m.groupName)?.groupName || '',
           attachmentPending: lastFailedIdx > lastReadIdx,
           authorizedSender: session.authorizedSender || session.messages.find(m => m.explicitMention && m.senderJid)?.senderJid || ''
@@ -631,6 +666,9 @@ async function handleConfirmation(sock, msg, text, quotedId) {
     if (index !== null) return handleTabSelection(sock, msg, `tab:${key}:${index}`);
     return false;
   }
+  if (entry.kind === 'vessel-confirmation') {
+    return handleVesselConfirmation(sock, msg, key, text);
+  }
   console.log('Resposta de conferência recebida:', groupJid, entry.sessionId, messageId);
   const reply = async text => {
     try { await sock.sendMessage(groupJid, { text, quoted: msg }); } catch {}
@@ -700,6 +738,7 @@ async function handleConfirmation(sock, msg, text, quotedId) {
     );
     const saved = await publishReview(sock, groupJid, sessionId, {
       data: enrichedData, conflicts, missingUnits:(entry.missingUnits || []).filter(label => !corrections.some(change => foldText(label).replace(/ /g, '_') === change.key)), tabTitle: entry.tabTitle, groupName:entry.groupName, sourceVersion: entry.sourceVersion, startedAt: entry.startedAt, parentKey: key,
+      vesselConfirmed: !corrections.some(change => change.key === 'vessel'),
       authorizedSender: entry.authorizedSender, attachmentPending: entry.attachmentPending,
       requireExisting: Boolean(entry.target?.row || entry.requireExisting) && history.sameEquipment(enrichedData, entry.data)
     }, { senderId: approverId, confirmationId: key });
@@ -713,6 +752,38 @@ async function handleConfirmation(sock, msg, text, quotedId) {
     appendPending({ groupJid, messageId, sessionId, reason: 'falha ao gravar atualização incremental' });
     await reply('Não consegui concluir a gravação no Google Sheets. Reenvie os dados para tentar novamente.');
   }
+  return true;
+}
+
+async function handleVesselConfirmation(sock, msg, key, text) {
+  const group = msg.key.remoteJid;
+  const entry = confirmations.get(key);
+  const current = entry && confirmations.vesselCheck?.(group, entry.sessionId);
+  if (!entry || entry.group !== group || entry.kind !== 'vessel-confirmation' || current?.[0] !== key) return false;
+  if (entry.status !== 'sent') return true;
+  const clean = stripMentions(text).trim();
+  const approved = isApproval(clean) || /^(?:[eé]|isso|exato|positivo|pode)[.!\s]*$/i.test(clean);
+  const rejected = /^(?:n[aã]o|nao|manter|original)(?:[,;:\s]+.*)?$/i.test(clean);
+  const vesselCorrection = parseCorrection(clean).find(c => c.key === 'vessel');
+  if (!approved && !rejected && !vesselCorrection) return false;
+  if (!isAuthorizedForConfirmation(msg, entry)) {
+    await sock.sendMessage(group, { text: 'Você não está autorizado a responder a esta solicitação.', quoted: msg });
+    return true;
+  }
+  if (entry.createdAt && Date.now() - entry.createdAt > PROPOSAL_TTL_MS) {
+    await sock.sendMessage(group, { text: 'Esta confirmação expirou. Marque o bot novamente para iniciar outra solicitação.', quoted: msg });
+    return true;
+  }
+  const chosenVessel = approved ? entry.suggestedVessel : (vesselCorrection ? vesselCorrection.value : entry.originalVessel);
+  if (!confirmations.confirmVessel(key, chosenVessel)) return true;
+  const config = getAlignmentConfig ? await getAlignmentConfig().catch(() => null) : null;
+  const nextData = defaultEnrichFromConfig({ ...entry.proposal.data, vessel: chosenVessel }, config);
+  const saved = await publishReview(sock, group, entry.sessionId, {
+    ...entry.proposal,
+    data: nextData,
+    vesselConfirmed: true
+  });
+  if (saved && msg.key.id) { markSeen(group, msg.key.id); saveSeenIds(); }
   return true;
 }
 
@@ -779,6 +850,19 @@ async function handleMessageInternal(sock, msg, options = {}) {
 
     if (!attachment && !options.replay && !contextInfo.stanzaId) {
       const handled = await serializeConfirmations(groupJid, async () => {
+        const cleanText = stripMentions(text).trim();
+        const vesselChecks = confirmations.openVesselChecks?.(groupJid) || [];
+        if (vesselChecks.length) {
+          const looksLikeVesselAnswer = isApproval(cleanText) ||
+            /^(?:[eé]|isso|exato|positivo|pode)[.!\s]*$/i.test(cleanText) ||
+            /^(?:n[aã]o|nao|manter|original)(?:[,;:\s]+.*)?$/i.test(cleanText) ||
+            parseCorrection(cleanText).some(c => c.key === 'vessel');
+          if (looksLikeVesselAnswer) {
+            if (vesselChecks.length === 1) return handleVesselConfirmation(sock, msg, vesselChecks[0][0], text);
+            await sock.sendMessage(groupJid, { text: 'Há mais de uma confirmação de embarcação em aberto. Use “Responder” na mensagem específica.', quoted: msg });
+            return true;
+          }
+        }
         const index = tabChoiceIndex(text);
         const selections = index === null ? [] : (confirmations.openSelections?.(groupJid) || []);
         if (selections.length === 1) return handleTabSelection(sock, msg, `tab:${selections[0][0]}:${index}`);
@@ -788,7 +872,6 @@ async function handleMessageInternal(sock, msg, options = {}) {
         }
         const open = confirmations.latestOpen?.(groupJid) || [];
         if (!open.length) return false;
-        const cleanText = stripMentions(text);
         const correction = parseCorrection(cleanText, open.length === 1 ? open[0].conflicts || [] : [], open.length === 1 ? open[0].data || {} : {});
         if (!correction.length && !correction.invalidFields?.length) return false;
         if (open.length === 1) return handleConfirmation(sock, msg, text, open[0].messageId);

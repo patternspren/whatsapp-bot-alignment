@@ -138,6 +138,21 @@ async function readHistory(sheets, spreadsheetId, tabTitle, unformatted = false)
   return { rows, ...schema };
 }
 
+function levenshtein(a, b) {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const curr = [i];
+    for (let j = 1; j <= b.length; j++) {
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = curr;
+  }
+  return prev[b.length];
+}
+
 function selectRecordTarget(history, data, sessionId, tabTitle) {
   const { rows, cols, headers, groups } = history;
   const eqCol = equipmentColumn(cols);
@@ -145,6 +160,10 @@ function selectRecordTarget(history, data, sessionId, tabTitle) {
   const vessel = normalize(data.vessel);
   const equipment = equipmentIdentity(rawEquipment);
   if (!isKnown(data.vessel) || !isKnown(rawEquipment) || !equipment) return { status: 'identity_missing' };
+  const eqAliases = new Set(
+    [rawEquipment, cols.equipment === undefined ? data.equipment : null, cols.equipment === undefined ? data.class : null]
+      .filter(isKnown).map(equipmentIdentity).filter(Boolean)
+  );
   const candidates = [];
   const sessions = [];
   const unidentified = [];
@@ -152,7 +171,7 @@ function selectRecordTarget(history, data, sessionId, tabTitle) {
     const row = rows[index];
     const parts = markerParts(row[cols.comments]);
     if (normalize(row[cols.vessel]) === vessel) {
-      if (equipmentIdentity(row[eqCol]) === equipment) candidates.push(index);
+      if (eqAliases.has(equipmentIdentity(row[eqCol]))) candidates.push(index);
       if (!isKnown(row[eqCol])) unidentified.push(index);
     }
     if (parts.includes(`session:${sessionId}`)) sessions.push(index);
@@ -161,7 +180,11 @@ function selectRecordTarget(history, data, sessionId, tabTitle) {
   let index;
   if (sessions.length > 1) return { status: 'ambiguous_target', rows: sessions.map(i => i + 1) };
   if (sessions.length === 1) {
-    if (!candidates.includes(sessions[0])) return { status: 'identity_changed' };
+    const sessionRow = rows[sessions[0]];
+    const sameEq = eqAliases.has(equipmentIdentity(sessionRow[eqCol]));
+    const rowVessel = normalize(sessionRow[cols.vessel]);
+    const sameOrTypoVessel = rowVessel === vessel || (rowVessel.length >= 6 && vessel.length >= 6 && levenshtein(rowVessel, vessel) <= 2);
+    if (!candidates.includes(sessions[0]) && !(sameEq && sameOrTypoVessel)) return { status: 'identity_changed' };
     [index] = sessions;
   } else if (candidates.length) {
     const date = dateIdentity(data.date);

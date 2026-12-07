@@ -97,30 +97,151 @@ function glossaryTerms(row) {
   return splitAliasTerms(raw);
 }
 
-function enrichFromConfig(data, config) {
-  if (!data || !config?.taxonomy?.length || !isKnownValue(data.vessel)) return { ...data };
-  const rawEq = isKnownValue(data.equipment) ? data.equipment : (isKnownValue(data.class) ? data.class : '');
-  if (!isKnownValue(rawEq)) return { ...data };
+function editDistance(a, b) {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const curr = [i];
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    prev = curr;
+  }
+  return prev[b.length];
+}
 
-  const vesselNorm = norm(data.vessel);
-  let vesselRows = config.taxonomy.filter(row => norm(row.vessel || row.navio || row.embarcacao || row.nome) === vesselNorm);
-  if (!vesselRows.length) {
-    const distinctVessels = [...new Set(config.taxonomy.map(row => norm(row.vessel || row.navio || row.embarcacao || row.nome)).filter(Boolean))];
-    const fuzzy = distinctVessels.filter(v => v.endsWith(' ' + vesselNorm) || vesselNorm.endsWith(' ' + v));
-    if (fuzzy.length === 1) {
-      vesselRows = config.taxonomy.filter(row => norm(row.vessel || row.navio || row.embarcacao || row.nome) === fuzzy[0]);
+const VESSEL_PREFIX_RE = /^(?:bram|psv|ahts|osrv|rsv|lh|mv|m\/v)\s+/;
+
+function knownVessels(config) {
+  const byNorm = new Map();
+  for (const row of config?.masterlist || []) {
+    const raw = String(row.nome || row.vessel || row.embarcacao || row.navio || '').trim();
+    const key = norm(raw);
+    if (key && !byNorm.has(key)) byNorm.set(key, raw);
+  }
+  for (const row of config?.taxonomy || []) {
+    const raw = String(row.vessel || row.navio || row.embarcacao || row.nome || '').trim();
+    const key = norm(raw);
+    if (key && !byNorm.has(key)) byNorm.set(key, raw);
+  }
+  return byNorm;
+}
+
+function findVesselCandidate(rawVessel, config, geminiSuggestion = '') {
+  if (!isKnownValue(rawVessel)) return { status: 'missing' };
+  const vessels = knownVessels(config);
+  if (!vessels.size) return { status: 'unknown' };
+
+  const inputNorm = norm(rawVessel);
+  const inputCore = inputNorm.replace(VESSEL_PREFIX_RE, '').trim();
+  if (vessels.has(inputNorm)) return { status: 'exact', canonical: vessels.get(inputNorm) };
+
+  const exactCore = [...vessels.entries()].filter(([k]) => k === inputCore || k.replace(VESSEL_PREFIX_RE, '').trim() === inputCore);
+  if (exactCore.length === 1) return { status: 'exact', canonical: exactCore[0][1] };
+
+  if (isKnownValue(geminiSuggestion)) {
+    const sugNorm = norm(geminiSuggestion);
+    const sugCore = sugNorm.replace(VESSEL_PREFIX_RE, '').trim();
+    const matched = vessels.get(sugNorm) || [...vessels.entries()].find(([k]) => k.replace(VESSEL_PREFIX_RE, '').trim() === sugCore)?.[1];
+    if (matched && norm(matched) !== inputNorm) {
+      return { status: 'suggested', canonical: matched, source: 'gemini' };
     }
   }
-  if (!vesselRows.length) return { ...data };
 
+  const maxDist = inputCore.length >= 7 ? Math.min(2, Math.floor(inputCore.length * 0.25)) : (inputCore.length >= 4 ? 1 : 0);
+  if (maxDist > 0) {
+    let bestDist = Infinity;
+    let bestMatches = [];
+    for (const [key, canonical] of vessels.entries()) {
+      const targetCore = key.replace(VESSEL_PREFIX_RE, '').trim();
+      const d = Math.min(editDistance(inputNorm, key), editDistance(inputCore, targetCore));
+      if (d <= maxDist) {
+        if (d < bestDist) { bestDist = d; bestMatches = [canonical]; }
+        else if (d === bestDist) bestMatches.push(canonical);
+      }
+    }
+    if (bestMatches.length === 1) return { status: 'suggested', canonical: bestMatches[0], source: 'fuzzy' };
+  }
+
+  if (inputCore.length >= 4 && !inputCore.includes(' ')) {
+    const tokenMatches = [...vessels.entries()]
+      .filter(([key]) => containsTerm(key, inputCore))
+      .map(([, canonical]) => canonical);
+    if (tokenMatches.length === 1) return { status: 'suggested', canonical: tokenMatches[0], source: 'token' };
+  }
+
+  return { status: 'unknown' };
+}
+
+function buildGlossaryIndex(config) {
   const glossaryByTax = new Map();
-  for (const row of config.glossary || []) {
-    const key = norm(row.taxonomia || row['equipment class'] || row['classe do equipamento']);
+  for (const row of config?.glossary || []) {
+    const rawTax = String(row.taxonomia || row['equipment class'] || row['classe do equipamento'] || '').trim();
+    const key = norm(rawTax);
     if (!key) continue;
-    const prev = glossaryByTax.get(key) || { terms: [], bordo: '' };
+    const prev = glossaryByTax.get(key) || { rawTax, terms: [], bordo: '' };
     prev.terms.push(...glossaryTerms(row));
     if (row.bordo) prev.bordo = [prev.bordo, row.bordo].filter(Boolean).join('; ');
     glossaryByTax.set(key, prev);
+  }
+  return glossaryByTax;
+}
+
+function resolveClassFromGlossary(rawEq, glossaryByTax) {
+  if (!isKnownValue(rawEq) || !glossaryByTax.size) return '';
+  const eqNorm = norm(rawEq);
+  const eqNum = detectNumber(eqNorm);
+  const eqSide = detectSide(eqNorm);
+  const eqBaseNoNum = eqNorm.replace(/\b(?:no\.?\s*|#\s*)?0*\d+\b/g, ' ').replace(/\b(?:bombordo|portside|port|bb|boreste|starboard|stbd|be|vante|forward|fwd|re|aft)\b/g, ' ').replace(/\s+/g, ' ').trim();
+
+  let matches = [...glossaryByTax.entries()].filter(([taxNorm, entry]) => {
+    if (eqNorm === taxNorm) return true;
+    const taxBase = taxNorm.replace(/\bno\.?\s*\d+\b/g, '').replace(/,\s*(?:alternator|elect\.?\s*motor)\b/g, '').replace(/\s+/g, ' ').trim();
+    if (eqBaseNoNum && taxBase && (containsTerm(eqBaseNoNum, taxBase) || containsTerm(taxBase, eqBaseNoNum))) return true;
+    return entry.terms.some(term => containsTerm(eqNorm, term) || (eqBaseNoNum && containsTerm(eqBaseNoNum, term)));
+  });
+  if (!matches.length) return '';
+  if (eqNum) {
+    const byNum = matches.filter(([taxNorm]) => new RegExp(`\\b(?:no\\.?\\s*|#\\s*)0*${eqNum}\\b`).test(taxNorm));
+    if (byNum.length) matches = byNum;
+  } else if (eqSide) {
+    const bySide = matches.filter(([, entry]) => detectSide(norm(entry.bordo)) === eqSide);
+    if (bySide.length) matches = bySide;
+  }
+  return matches.length === 1 ? matches[0][1].rawTax : '';
+}
+
+function enrichFromConfig(data, config) {
+  if (!data || !config) return { ...data };
+  const rawEq = isKnownValue(data.equipment) ? data.equipment : (isKnownValue(data.class) ? data.class : '');
+  if (!isKnownValue(rawEq)) return { ...data };
+
+  const glossaryByTax = buildGlossaryIndex(config);
+  const result = { ...data };
+
+  let vesselRows = [];
+  if (config.taxonomy?.length && isKnownValue(data.vessel)) {
+    const vesselNorm = norm(data.vessel);
+    const vesselCore = vesselNorm.replace(VESSEL_PREFIX_RE, '').trim();
+    vesselRows = config.taxonomy.filter(row => norm(row.vessel || row.navio || row.embarcacao || row.nome) === vesselNorm);
+    if (!vesselRows.length) {
+      const distinctVessels = [...new Set(config.taxonomy.map(row => norm(row.vessel || row.navio || row.embarcacao || row.nome)).filter(Boolean))];
+      const fuzzy = distinctVessels.filter(v => v === vesselCore || v.replace(VESSEL_PREFIX_RE, '').trim() === vesselCore || v.endsWith(' ' + vesselNorm) || vesselNorm.endsWith(' ' + v));
+      if (fuzzy.length === 1) {
+        vesselRows = config.taxonomy.filter(row => norm(row.vessel || row.navio || row.embarcacao || row.nome) === fuzzy[0]);
+      }
+    }
+  }
+
+  if (!vesselRows.length) {
+    if (!isKnownValue(result.class)) {
+      const glossaryClass = resolveClassFromGlossary(rawEq, glossaryByTax);
+      if (glossaryClass) result.class = glossaryClass;
+    }
+    return result;
   }
 
   const eqNorm = norm(rawEq);
@@ -140,7 +261,13 @@ function enrichFromConfig(data, config) {
     return false;
   });
 
-  if (!candidates.length) return { ...data };
+  if (!candidates.length) {
+    if (!isKnownValue(result.class)) {
+      const glossaryClass = resolveClassFromGlossary(rawEq, glossaryByTax);
+      if (glossaryClass) result.class = glossaryClass;
+    }
+    return result;
+  }
 
   if (eqNum) {
     const byNum = candidates.filter(row => {
@@ -157,7 +284,6 @@ function enrichFromConfig(data, config) {
     if (bySide.length) candidates = bySide;
   }
 
-  const result = { ...data };
   const uniqueField = (getter) => {
     const vals = candidates.map(getter).filter(isKnownValue);
     if (vals.length !== candidates.length) return '';
@@ -177,5 +303,5 @@ function enrichFromConfig(data, config) {
   return result;
 }
 
-module.exports = { norm, rowsAsObjects, loadAlignmentConfig, enrichFromConfig };
+module.exports = { norm, rowsAsObjects, loadAlignmentConfig, enrichFromConfig, findVesselCandidate, editDistance };
 
