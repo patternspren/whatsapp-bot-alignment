@@ -297,3 +297,38 @@ test('foto única com unidade separada na evidência e rótulo diferente da lege
   assert.equal(checked.fields['Radial horizontal'], '-0.02 mm');
  } finally {global.fetch=old;}
 });
+
+test('foto com legenda sem medições aciona leitor dedicado da tela PRUFTECHNIK', async () => {
+ const old=global.fetch; let calls=0;
+ global.fetch=async (_url, options)=>{
+  calls+=1;
+  const prompt=JSON.parse(options.body).contents[0].parts[0].text;
+  if (prompt.includes('Leia SOMENTE a imagem anexada')) {
+   return {ok:true,json:async()=>({candidates:[{content:{parts:[{text:JSON.stringify({
+    compatible:true, unit:'mm',
+    values:{'Axial Vertical':'0.03','Radial Vertical':'-0.07','Axial Horizontal':'0.00','Radial Horizontal':'-0.02'}
+   })}]}}]})};
+  }
+  return {ok:true,json:async()=>({candidates:[{content:{parts:[{text:JSON.stringify({
+   records:[{vessel:'Deborah Key',equipment:'MCP 01',facts:[
+    {field:'Data',value:'22/11/2026',evidence:'data: 22/11/2026'}
+   ]}]
+  })}]}}]})};
+ };
+ try {
+  const schema=[
+   {title:'Data',mappedAs:['date']},
+   {title:'Axial Vertical',mappedAs:['axial_vertical']},
+   {title:'Radial Vertical',mappedAs:['radial_vertical']},
+   {title:'Axial Horizontal',mappedAs:['axial_horizontal']},
+   {title:'Radial Horizontal',mappedAs:['radial_horizontal']}
+  ];
+  const g=makeGeminiFunctions({apiKey:'test',model:'gemini-3.1-flash-lite',attachmentModel:'gemini-4-hydrogen',config:{},getRecordSchema:async()=>schema,onExtract:async()=>({})});
+  const summary=await g.inspectAttachment({caption:'favor notar dados de alinhamento do MCP 01 do Deborah Key\ndata: 22/11/2026',groupName:'Grupo',fileName:'',mimeType:'image/jpeg',data:Buffer.from('img')});
+  assert.equal(calls, 2);
+  assert.match(summary, /Axial Vertical: 0\.03 mm/);
+  assert.match(summary, /Radial Vertical: -0\.07 mm/);
+  assert.match(summary, /Axial Horizontal: 0\.00 mm/);
+  assert.match(summary, /Radial Horizontal: -0\.02 mm/);
+ } finally {global.fetch=old;}
+});
