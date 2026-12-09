@@ -300,5 +300,91 @@ function enrichFromConfig(data, config) {
   return result;
 }
 
-module.exports = { norm, rowsAsObjects, loadAlignmentConfig, enrichFromConfig, findVesselCandidate, editDistance };
+function equipmentReferences(data, config) {
+  const equipment = norm(data.equipment);
+  const canonical = norm(data.class);
+  if (!equipment) return [];
+  const equipmentBase = equipment.replace(/\b(?:no\.?\s*|#\s*)?0*\d+\b/g, '').trim();
+  return [...buildGlossaryIndex(config).values()].filter(entry => {
+    return norm(entry.rawTax) === canonical || norm(entry.rawTax) === equipment ||
+      entry.terms.some(term => containsTerm(equipment, term) || containsTerm(equipmentBase, term));
+  }).slice(0, 20);
+}
+
+function listKnownVessels(config) {
+  return [...knownVessels(config).values()];
+}
+
+function listKnownClasses(config) {
+  const byNorm = new Map();
+  for (const entry of buildGlossaryIndex(config).values()) {
+    const key = norm(entry.rawTax);
+    if (key && !byNorm.has(key)) byNorm.set(key, entry.rawTax);
+  }
+  for (const row of config?.taxonomy || []) {
+    const raw = String(row['equipment class'] || row.taxonomia || row['classe do equipamento'] || '').trim();
+    const key = norm(raw);
+    if (key && !byNorm.has(key)) byNorm.set(key, raw);
+  }
+  return [...byNorm.values()];
+}
+
+function inspectTaxonomyMatch(data, config) {
+  const rawEq = isKnownValue(data?.equipment) ? data.equipment : (isKnownValue(data?.class) ? data.class : '');
+  const glossaryByTax = buildGlossaryIndex(config);
+  let vesselRows = [];
+  if (config?.taxonomy?.length && isKnownValue(data?.vessel)) {
+    const vesselNorm = norm(data.vessel);
+    const vesselCore = vesselNorm.replace(VESSEL_PREFIX_RE, '').trim();
+    vesselRows = config.taxonomy.filter(row => norm(row.vessel || row.navio || row.embarcacao || row.nome) === vesselNorm);
+    if (!vesselRows.length) {
+      const distinctVessels = [...new Set(config.taxonomy.map(row => norm(row.vessel || row.navio || row.embarcacao || row.nome)).filter(Boolean))];
+      const fuzzy = distinctVessels.filter(v => v === vesselCore || v.replace(VESSEL_PREFIX_RE, '').trim() === vesselCore || v.endsWith(' ' + vesselNorm) || vesselNorm.endsWith(' ' + v));
+      if (fuzzy.length === 1) {
+        vesselRows = config.taxonomy.filter(row => norm(row.vessel || row.navio || row.embarcacao || row.nome) === fuzzy[0]);
+      }
+    }
+  }
+  const vesselTaxonomy = vesselRows.map(row => ({
+    class: String(row['equipment class'] || row.taxonomia || row['classe do equipamento'] || '').trim(),
+    maker: String(row.maker || row.fabricante || '').trim(),
+    model: String(row.model || row.modelo || '').trim()
+  })).filter(row => row.class);
+  if (!isKnownValue(rawEq)) {
+    return { vesselHasTaxonomy: vesselRows.length > 0, vesselCandidates: [], glossaryMatches: [], vesselTaxonomy, hasNumber: false };
+  }
+  const eqNorm = norm(rawEq);
+  const eqNum = detectNumber(eqNorm);
+  const eqBaseNoNum = eqNorm.replace(/\b(?:no\.?\s*|#\s*)?0*\d+\b/g, ' ').replace(/\b(?:bombordo|portside|port|bb|boreste|starboard|stbd|be|vante|forward|fwd|re|aft)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  const matchesEntry = (taxNorm, entry) => {
+    if (!taxNorm) return false;
+    if (eqNorm === taxNorm) return true;
+    const taxBase = taxNorm.replace(/\bno\.?\s*\d+\b/g, '').replace(/,\s*(?:alternator|elect\.?\s*motor)\b/g, '').replace(/\s+/g, ' ').trim();
+    if (eqBaseNoNum && taxBase && (containsTerm(eqBaseNoNum, taxBase) || containsTerm(taxBase, eqBaseNoNum))) return true;
+    return Boolean(entry?.terms?.some(term => containsTerm(eqNorm, term) || (eqBaseNoNum && containsTerm(eqBaseNoNum, term))));
+  };
+  let matchingRows = vesselRows.filter(row => {
+    const taxName = row['equipment class'] || row.taxonomia || row['classe do equipamento'] || '';
+    const taxNorm = norm(taxName);
+    return matchesEntry(taxNorm, glossaryByTax.get(taxNorm));
+  });
+  if (eqNum) {
+    const byNum = matchingRows.filter(row => new RegExp(`\\b(?:no\\.?\\s*|#\\s*)0*${eqNum}\\b`).test(norm(row['equipment class'] || row.taxonomia || row['classe do equipamento'])));
+    if (byNum.length) matchingRows = byNum;
+  }
+  const vesselCandidates = [...new Set(matchingRows.map(row => String(row['equipment class'] || row.taxonomia || row['classe do equipamento'] || '').trim()).filter(Boolean))];
+  let glossaryEntries = [...glossaryByTax.entries()].filter(([taxNorm, entry]) => matchesEntry(taxNorm, entry));
+  if (eqNum) {
+    const byNum = glossaryEntries.filter(([taxNorm]) => new RegExp(`\\b(?:no\\.?\\s*|#\\s*)0*${eqNum}\\b`).test(taxNorm));
+    if (byNum.length) glossaryEntries = byNum;
+  }
+  const glossaryMatches = [...new Set(glossaryEntries.map(([, entry]) => entry.rawTax).filter(Boolean))];
+  return { vesselHasTaxonomy: vesselRows.length > 0, vesselCandidates, glossaryMatches, vesselTaxonomy, hasNumber: Boolean(eqNum) };
+}
+
+module.exports = {
+  norm, containsTerm, rowsAsObjects, loadAlignmentConfig, enrichFromConfig,
+  findVesselCandidate, equipmentReferences, editDistance,
+  listKnownVessels, listKnownClasses, inspectTaxonomyMatch
+};
 
