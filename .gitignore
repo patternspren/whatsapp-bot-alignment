@@ -9,6 +9,8 @@ credentials.json
 auth_info_baileys/
 processed-message-ids.json
 alignment-sessions.json
+alignment-flow.json
+alignment-media/
 feedbacks.json
 messages-responsable.json
 disabled_users.json

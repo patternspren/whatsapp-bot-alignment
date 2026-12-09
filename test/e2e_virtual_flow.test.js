@@ -202,7 +202,7 @@ function bootVirtualBot({ env = {}, fetchHandler, sheets, initialRows = null, ba
   };
 
   vm.runInNewContext(
-    source.slice(0, cut) + '\nthis.handle = handleMessage; this.tracker = alignmentTracker; this.setSock = s => { activeSock = s; }; this.startBot = startBot; this.confirmations = confirmations;',
+    source.slice(0, cut) + '\nthis.handle = handleMessage; this.tracker = alignmentTracker; this.setSock = s => { activeSock = s; }; this.startBot = startBot; this.confirmations = confirmations; this.drainFlow = () => Promise.all(alignmentFlow.pending());',
     context
   );
   context.setSock(sock);
@@ -223,9 +223,12 @@ function bootVirtualBot({ env = {}, fetchHandler, sheets, initialRows = null, ba
     consoleErrors,
     rows: virtualSheets.rows,
     sheets: virtualSheets.sheets,
+    confirmations: context.confirmations,
+    tracker: context.tracker,
     handle: async (msg) => { lastSender.set(msg.key.remoteJid, msg.key.participant); await context.handle(sock, msg); await choosePending(); },
     tick: async () => { await context.tracker.tick(); await choosePending(); },
     startBot: () => context.startBot(),
+    drainFlow: () => context.drainFlow(),
     cleanup: () => {
       global.fetch = origFetch;
       for (const t of timers) clearTimeout(t);
@@ -568,11 +571,94 @@ test('E2E virtual: regressões (Glossário com Bordo, período de datas, verifyE
         }
       ]
     });
-    await bot.tick();
+    await bot.drainFlow();
     assert.equal(bot.sentMessages.length, 1);
-    assert.equal(bot.rows.length, 3);
-    assert.equal(bot.rows[2][6], '0.03 mm');
-    assert.match(bot.sentMessages[0].text, /Dados recebidos gravados na nova linha 3/);
+    assert.equal(bot.rows.length, 2);
+    assert.match(bot.sentMessages[0].text, /Qual alinhamento você quer registrar/);
+  } finally {
+    bot.cleanup();
+  }
+});
+
+test('Em produção, pergunta a categoria primeiro e grava somente após validar a resposta', async () => {
+  const virtual = createVirtualSheets();
+  virtual.configTabs.Taxonomia = [
+    ['Vessel', 'Equipment Class', 'Maker'], ['BRAM Atlas', 'Propulsion Engine No.1', 'Caterpillar']
+  ];
+  virtual.configTabs.Glossario = [['Taxonomia', 'Possiveis nomes'], ['Propulsion Engine No.1', 'MCP']];
+  const calls = [];
+  const measure = ['Axial Vertical', 'Axial Horizontal', 'Radial Vertical', 'Radial Horizontal'];
+  const bot = bootVirtualBot({
+    sheets: virtual.sheets, initialRows: virtual.rows,
+    fetchHandler: async (_url, options) => {
+      const prompt = JSON.parse(options.body).contents[0].parts[0].text;
+      let result;
+      if (prompt.includes('Leia o documento inteiro')) {
+        calls.push('imagem');
+        result = { records: [{
+          vessel: 'BRAM Atlas', equipment: 'MCP 1',
+          facts: measure.map(field => ({ field, value: '0.03 mm', evidence: 'Tela final: 0.03 mm' }))
+        }] };
+      } else if (prompt.includes('Extraia um registro')) {
+        calls.push('extração');
+        assert.ok(!prompt.includes('CONFIGURAÇÃO ONLINE'));
+        const hasReply = prompt.includes('GAP final: 25 mm');
+        const field = (value, message = 1) => ({ value, message, quote: value });
+        result = [{
+          status: 'incomplete', vessel: field('BRAM Atlas'), equipment: field('MCP 1'),
+          fields: {
+            date: field('22/11/2026'), motivation: field('preventiva'), executor: field('Navship'),
+            ...(hasReply && { coupling_gap: field('25 mm', 2) })
+          }
+        }];
+      } else if (prompt.includes('Confira os registros')) {
+        calls.push('validação');
+        assert.match(prompt, /Caterpillar/);
+        result = prompt.includes('faltam Coupling GAP')
+          ? { valid: false, question: 'Qual foi o Coupling GAP final do MCP 1?' }
+          : { valid: true, question: '' };
+      } else {
+        assert.fail('Chamada inesperada ao Gemini');
+      }
+      return { ok: true, json: async () => ({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(result) }] } }]
+      }) };
+    }
+  });
+  const group = 'grupo-atlas@g.us';
+  function message(id, content) {
+    return { key: { remoteJid: group, id, participant: 'u@s.whatsapp.net' }, message: content };
+  }
+  try {
+    await bot.startBot();
+    const receive = async msg => {
+      await bot.events['messages.upsert']({ type: 'notify', messages: [msg] });
+      await bot.drainFlow();
+    };
+    await receive(message('image', { imageMessage: {
+      mimetype: 'image/jpeg', caption: '@bot BRAM Atlas, MCP 1, preventiva, 22/11/2026, Navship',
+      contextInfo: { mentionedJid: ['5511999990000@s.whatsapp.net'] }
+    } }));
+    assert.match(bot.sentMessages[0].text, /1\. Modelo alinhamento/);
+    assert.deepEqual(calls, []);
+    assert.equal(virtual.rows.length, 2);
+
+    await receive(message('selection', { conversation: 'modelo alinhamento' }));
+    assert.deepEqual(calls, ['imagem', 'extração', 'validação']);
+    assert.equal(virtual.rows.length, 2);
+    assert.equal(bot.sentMessages[1].text, 'Qual foi o Coupling GAP final do MCP 1?');
+
+    await receive(message('reply', { extendedTextMessage: {
+      text: 'GAP final: 25 mm', contextInfo: { stanzaId: bot.sentMessages[1].id }
+    } }));
+    assert.deepEqual(calls, ['imagem', 'extração', 'validação', 'extração', 'validação']);
+    assert.equal(virtual.rows.length, 3);
+    assert.deepEqual(virtual.rows[2].slice(0, 11), [
+      'BRAM Atlas', 'MCP 1', 'Caterpillar', '22/11/2026', 'preventiva', 'Navship',
+      '0.03 mm', '0.03 mm', '0.03 mm', '0.03 mm', '25 mm'
+    ]);
+    assert.match(bot.sentMessages[2].text, /Alinhamento registrado/);
+    assert.deepEqual(bot.consoleErrors, []);
   } finally {
     bot.cleanup();
   }
@@ -675,6 +761,149 @@ test('startBot usa a versão mais recente do WhatsApp Web retornada por fetchLat
   try {
     await bot.startBot();
     assert.deepEqual(receivedOpts?.version, [2, 3000, 1057630035]);
+  } finally {
+    bot.cleanup();
+  }
+});
+
+test('E2E QA #5, #7 e #9: propostas e sessões legadas passam pela validação nova sem expirar, @bot responde à pergunta ativa e leitura de imagem recebe groupName', async () => {
+  const virtual = createVirtualSheets();
+  virtual.configTabs.Taxonomia = [
+    ['Vessel', 'Equipment Class', 'Maker'],
+    ['BRAM Atlas', 'Propulsion Engine No.1', 'Caterpillar']
+  ];
+  virtual.configTabs.Glossario = [['Taxonomia', 'Possiveis nomes'], ['Propulsion Engine No.1', 'MCP']];
+  // Linha parcial já criada antes do deploy com session:legacy-sess-01 (sem Executor e sem Coupling GAP)
+  virtual.rows.push([
+    'BRAM Atlas', 'MCP 1', 'Caterpillar', '22/11/2026', 'preventiva', 'não informado',
+    '0.03 mm', '0.03 mm', '0.03 mm', '0.03 mm', 'não informado', 'session:legacy-sess-01'
+  ]);
+
+  const seenAttachmentPrompts = [];
+  const calls = [];
+  const bot = bootVirtualBot({
+    sheets: virtual.sheets,
+    initialRows: virtual.rows,
+    fetchHandler: async (_url, options) => {
+      const prompt = JSON.parse(options.body).contents[0].parts[0].text;
+      let result;
+      if (prompt.includes('Leia o documento inteiro')) {
+        calls.push('imagem');
+        seenAttachmentPrompts.push(prompt);
+        result = { records: [{ vessel: 'BRAM Atlas', equipment: 'MCP 1', facts: [] }] };
+      } else if (prompt.includes('Extraia um registro')) {
+        calls.push('extração');
+        const hasGap = prompt.includes('25 mm');
+        const hasExec = prompt.includes('Navship');
+        const f = (value, message = 1) => ({ value, message, quote: value });
+        const gapMsg = prompt.includes('"n":2') && hasGap ? 2 : 1;
+        const execMsg = prompt.includes('"n":3') && hasExec ? 3 : 2;
+        result = [{
+          status: 'incomplete',
+          vessel: f('BRAM Atlas'),
+          equipment: f('MCP 1'),
+          fields: {
+            date: f('22/11/2026'),
+            motivation: f('preventiva'),
+            method: f('laser'),
+            axial_vertical: f('0.03 mm'),
+            axial_horizontal: f('0.03 mm'),
+            radial_vertical: f('0.03 mm'),
+            radial_horizontal: f('0.03 mm'),
+            ...(hasGap ? { coupling_gap: f('25 mm', gapMsg) } : {}),
+            ...(hasExec ? { executor: f('Navship', execMsg) } : {})
+          }
+        }];
+      } else if (prompt.includes('Confira os registros')) {
+        calls.push('validação');
+        result = prompt.includes('faltam Executor')
+          ? { valid: false, question: 'Ainda falta o Executor para validar este alinhamento.' }
+          : { valid: true, question: '' };
+      } else {
+        result = { decision: 'related', alignment: true };
+      }
+      return {
+        ok: true,
+        json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify(result) }] } }] })
+      };
+    }
+  });
+
+  const legacyGroup = 'grupo-legado@g.us';
+  const sessionGroup = 'grupo-breeze@g.us';
+  try {
+    // 1. Semeia uma proposta legada aberta há 3 dias (> 24h) e uma sessão legada ativa antes do startBot()
+    const threeDaysAgo = Date.now() - 3 * 86_400_000;
+    const prepared = bot.confirmations.prepare(legacyGroup, 'legacy-sess-01', {
+      createdAt: threeDaysAgo,
+      tabTitle: 'Modelo alinhamento',
+      authorizedSender: 'u@s.whatsapp.net',
+      data: {
+        vessel: 'BRAM Atlas', equipment: 'MCP 1', maker: 'Caterpillar',
+        date: '22/11/2026', motivation: 'preventiva', method: 'laser',
+        axial_vertical: '0.03 mm', axial_horizontal: '0.03 mm',
+        radial_vertical: '0.03 mm', radial_horizontal: '0.03 mm'
+      },
+      conflicts: [],
+      text: 'Ainda faltam Executor e Coupling GAP.'
+    });
+    bot.confirmations.sent(prepared.key, 'legacy-bot-msg-1');
+
+    await bot.tracker.process({
+      group: sessionGroup, id: 's1', timestamp: new Date().toISOString(),
+      sender: 'Eng', senderJid: 'u2@s.whatsapp.net',
+      explicitMention: true, activatedByMention: true,
+      text: 'BRAM Breeze MCP 1'
+    });
+    assert.ok(bot.tracker.snapshot()[sessionGroup]);
+
+    // 2. Inicia o bot em modo produção (novo fluxo) -> sessão legada migra para alignmentFlow e limpa alignmentTracker
+    await bot.startBot();
+    assert.equal(bot.tracker.snapshot()[sessionGroup], undefined);
+    await bot.events['connection.update']({ connection: 'open' });
+    await bot.drainFlow();
+    assert.ok(bot.sentMessages.some(m => m.group === sessionGroup && /Qual alinhamento você quer registrar/.test(m.text)));
+
+    const receive = async msg => {
+      await bot.events['messages.upsert']({ type: 'notify', messages: [msg] });
+      await bot.drainFlow();
+    };
+
+    // 3. Usuário responde citando a proposta legada de 3 dias atrás apenas com Coupling GAP (ainda falta Executor!)
+    // O bot NÃO grava direto na planilha: migra para alignmentFlow, roda validação nova e pergunta pelo Executor!
+    await receive({
+      key: { remoteJid: legacyGroup, id: 'leg-reply-1', participant: 'u@s.whatsapp.net' },
+      message: {
+        extendedTextMessage: {
+          text: 'Coupling GAP: 25 mm',
+          contextInfo: { stanzaId: 'legacy-bot-msg-1' }
+        }
+      }
+    });
+    assert.equal(virtual.rows[2][10], 'não informado');
+    const executorQuestion = bot.sentMessages.find(m => m.group === legacyGroup && /Ainda falta o Executor/.test(m.text));
+    assert.ok(executorQuestion);
+
+    // 4. Usuário responde marcando @bot SEM swipe-reply ("@bot Executor: Navship") + foto para verificar groupName (#7 e #9)
+    await receive({
+      key: { remoteJid: legacyGroup, id: 'leg-reply-2', participant: 'u@s.whatsapp.net' },
+      message: {
+        imageMessage: {
+          mimetype: 'image/jpeg',
+          caption: '@bot Executor: Navship',
+          contextInfo: { mentionedJid: ['5511999990000@s.whatsapp.net'] }
+        }
+      }
+    });
+
+    // Verifica que inspectAttachment recebeu o nome do grupo ("BRAM Atlas") e que atualizou a MESMA linha 3 sem duplicar!
+    assert.equal(seenAttachmentPrompts.length, 1);
+    assert.match(seenAttachmentPrompts[0], /BRAM Atlas/);
+    assert.equal(virtual.rows.length, 3);
+    assert.equal(virtual.rows[2][5], 'Navship');
+    assert.equal(virtual.rows[2][10], '25 mm');
+    assert.ok(bot.sentMessages.some(m => m.group === legacyGroup && /Alinhamento registrado.*Linha: 3/.test(m.text)));
+    assert.deepEqual(bot.consoleErrors, []);
   } finally {
     bot.cleanup();
   }

@@ -1,20 +1,16 @@
 # whatsapp-bot-alignment
 
-Bot de WhatsApp que só inicia a análise quando alguém menciona o bot em um grupo. O Gemini interpreta mensagens, relatórios e imagens. Após a escolha da aba, o bot grava os dados válidos e pede os campos que ainda faltam.
+Bot de WhatsApp para registrar alinhamentos no Google Sheets. Quando alguém menciona o Mr Alinhamento em um grupo, ele pergunta primeiro qual categoria deve usar.
 
 ## Funcionamento
 
-- Antes da menção, o bot mantém em memória uma janela das mensagens recentes para usar como contexto quando for chamado. Depois da menção, acompanha aquele grupo por até duas horas. As sessões, filas de processamento e histórico de confirmações são isolados por grupo.
-- O Gemini considera o texto, o título do grupo, a taxonomia, o glossário e as combinações de máquinas da planilha de configuração (recarregadas periodicamente).
-- Anexos JPEG, PNG, WebP e PDF (inclusive quando enviados como `application/octet-stream` com extensão `.pdf`) são enviados ao Gemini para leitura. Relatórios com vários equipamentos geram uma proposta para cada equipamento. Anexos acima de 20 MB ou em formatos não suportados ficam pendentes para revisão.
-- PDFs com vários geradores recebem uma segunda leitura focada no GAP final de cada conjunto. Folga do virabrequim, pré-GAP e valores anteriores ao alinhamento não entram na coluna `Coupling GAP`.
-- Após identificar um alinhamento, o bot consulta as abas atuais e pede que alguém escolha o destino antes da primeira gravação. As listas interativas têm até dez opções; também é possível responder à mensagem numerada quando a lista não aparecer. A escolha fica associada ao alinhamento.
-- Com a aba escolhida e a linha identificada, o bot grava os dados válidos e informa os campos obrigatórios ainda faltantes. Para corrigir ou completar campos, use o formato `Axial Vertical: -0,01 mm`, respondendo à mensagem do equipamento quando houver vários alinhamentos abertos.
-- Uma divergência entre legenda e imagem fica pendente até receber o valor correto. Qualquer participante pode selecionar ou corrigir, salvo quando `AUTHORIZED_APPROVERS` estiver configurada ou `RESTRICT_CONFIRMATION_TO_REQUESTER=true`. A gravação é verificada na planilha.
-- Se embarcação ou equipamento ainda estiverem como `não informado`, o bot pede esses dados e não grava até poder identificar o registro com segurança.
-- O mesmo equipamento na mesma embarcação usa a linha existente, inclusive depois de duas horas. Se houver várias linhas históricas, a sessão ou uma data completa e única identifica a linha. Se o destino ficar ambíguo, ou mudar após a conferência, o bot pede nova validação antes de gravar.
-- Equipamentos diferentes podem ser registrados em sequência, cada um com sua própria seleção de aba.
-- Tolerâncias e medições são extraídas separadamente. O código não calcula valores nem conclui aceitabilidade sem dados compatíveis.
+1. Mencione o bot com os dados ou use a menção ao responder à mensagem que contém o alinhamento. O bot lista as categorias da planilha. Responda com o nome ou o número.
+2. Depois da escolha, o Gemini lê os anexos e o bot salva o que conseguiu extrair. A leitura usa os cabeçalhos da categoria escolhida. São aceitos JPEG, PNG, WebP e PDF de até 20 MB.
+3. O bot cruza os dados da mensagem e do anexo com a Masterlist, o Glossário e a Taxonomia. O Gemini analisa os dados e as referências aplicáveis.
+4. Se houver dados obrigatórios faltando, divergência ou identidade ambígua, o Gemini escreve a pergunta. Responda à pergunta para o bot validar novamente. Você pode responder em texto livre ou indicar o campo, como `Axial Vertical: -0,01 mm`. Para corrigir a categoria durante essa etapa, use `Categoria: nome da categoria`.
+5. Só depois da validação o bot grava e confere a linha na planilha. Relatórios com vários equipamentos são analisados em conjunto e cada equipamento é gravado na sua linha. Quando há várias linhas históricas para o mesmo equipamento, a sessão ou uma data completa e única identifica o destino.
+
+As coletas abertas ficam salvas entre reinícios e não expiram enquanto aguardam escolha ou resposta. Se uma chamada ao Gemini ou à planilha falhar, o bot retoma automaticamente a etapa pendente com intervalos crescentes. Quando há mais de uma coleta em aberto, use “Responder” na mensagem correspondente. As regras de participação do grupo continuam configuráveis por `AUTHORIZED_APPROVERS` e `RESTRICT_CONFIRMATION_TO_REQUESTER`.
 
 ## Planilhas e permissões
 

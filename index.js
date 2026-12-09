@@ -1,7 +1,7 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage, generateWAMessageFromContent, fetchLatestWaWebVersion } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage, generateWAMessageFromContent, fetchLatestWaWebVersion, BufferJSON } = require('@whiskeysockets/baileys');
 const qrcode = require('qrcode-terminal');
 const { google } = require('googleapis');
-google.options({ fetchImplementation: fetch });
+google.options({ fetchImplementation: fetch, timeout: 30000 });
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -107,6 +107,7 @@ function getMessageText(message) {
 }
 
 let alignmentTracker = null;
+let alignmentFlow = null;
 let gemini = null;
 let activeSock = null;
 let alignmentConfigPromise = null;
@@ -119,6 +120,9 @@ const { enrichFromConfig: rawEnrichFromConfig, findVesselCandidate: rawFindVesse
 const defaultEnrichFromConfig = typeof rawEnrichFromConfig === 'function' ? rawEnrichFromConfig : (data => data);
 const defaultFindVesselCandidate = typeof rawFindVesselCandidate === 'function' ? rawFindVesselCandidate : (() => ({ status: 'unknown' }));
 const history = require('./alignment_history');
+const sheetWriteQueues = new Map();
+const mediaDownloads = new Map();
+const alignmentMediaDir = path.join(__dirname, 'alignment-media');
 const notificationStates = new Set();
 const confirmations = createConfirmations(path.join(__dirname, 'alignment-confirmations.json'));
 const confirmationQueues = new Map();
@@ -234,6 +238,142 @@ function getMissingRequiredFields(effectiveData, conflicts = []) {
     return !history.isKnown(val) ||
       foldText(val) === 'usuario passou informacao divergente' ||
       conflictLabels.has(foldText(label));
+  });
+}
+
+function flowMessage(msg) {
+  const content = unwrapMessage(msg.message);
+  const attachment = content.imageMessage || content.documentMessage;
+  const timestamp = Number(msg.messageTimestamp) * 1000;
+  return {
+    id: msg.key.id, sender: msg.pushName || '',
+    timestamp: new Date(Number.isFinite(timestamp) ? timestamp : Date.now()).toISOString(),
+    text: stripMentions(getMessageText(msg.message)),
+    ...(attachment && {
+      attachment: {
+        envelope: JSON.stringify(msg, BufferJSON?.replacer),
+        mimeType: /^application\/octet-stream$/i.test(attachment.mimetype) && /\.pdf$/i.test(attachment.fileName)
+          ? 'application/pdf' : attachment.mimetype,
+        fileName: attachment.fileName || ''
+      }
+    })
+  };
+}
+
+function alignmentMediaKey(draftId, messageId) {
+  return crypto.createHash('sha256').update(`${draftId}|${messageId}`).digest('hex');
+}
+
+function cachedAlignmentMedia(sock, draftId, message) {
+  const { mimeType, envelope } = message.attachment;
+  if (!/^image\/(jpeg|png|webp)$|^application\/pdf$/i.test(mimeType)) return Promise.resolve(null);
+  const key = alignmentMediaKey(draftId, message.id);
+  const file = path.join(alignmentMediaDir, key);
+  if (mediaDownloads.has(key)) return mediaDownloads.get(key);
+  const download = (async () => {
+    try { return fs.readFileSync(file); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const data = await downloadMediaMessage(JSON.parse(envelope, BufferJSON?.reviver), 'buffer', { options: { timeout: 30000 } }, {
+      logger: P({ level: 'silent' }),
+      ...(sock?.updateMediaMessage ? { reuploadRequest: sock.updateMediaMessage } : {})
+    });
+    if (!data.length || data.length > 20 * 1024 * 1024) return null;
+    fs.mkdirSync(alignmentMediaDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file + '.tmp', data, { mode: 0o600 });
+    fs.renameSync(file + '.tmp', file);
+    return data;
+  })().finally(() => mediaDownloads.delete(key));
+  mediaDownloads.set(key, download);
+  return download;
+}
+
+async function resolveGroupName(sock, groupJid) {
+  const cached = groupTitleCache.get(groupJid);
+  if (cached?.name && Date.now() - cached.time <= 60 * 60 * 1000) return cached.name;
+  try {
+    const subject = (await sock?.groupMetadata?.(groupJid))?.subject || cached?.name || '';
+    if (subject) groupTitleCache.set(groupJid, { name: subject, time: Date.now() });
+    return subject;
+  } catch {
+    return cached?.name || '';
+  }
+}
+
+function flowRecordId(draft, data) {
+  if (draft.legacySessionId && (!draft.legacyEquipmentKey ||
+      history.equipmentIdentity(data.equipment) === draft.legacyEquipmentKey)) {
+    return draft.legacySessionId;
+  }
+  return crypto.createHash('sha256')
+    .update(JSON.stringify([draft.id, foldText(data.vessel), history.equipmentIdentity(data.equipment)]))
+    .digest('hex').slice(0, 24);
+}
+
+function configureAlignmentFlow(fileStore) {
+  const { createAlignmentFlow } = require('./alignment_flow');
+  const { reviewAlignment } = require('./alignment_review');
+  return createAlignmentFlow({
+    store: fileStore(path.join(__dirname, 'alignment-flow.json')),
+    listTabs: () => history.listTabs(sheets, spreadsheetId, { fresh: true }),
+    send: async (sock, group, text) => {
+      const sent = await sock.sendMessage(group, { text });
+      if (!sent?.key?.id) throw new Error('Mensagem de alinhamento sem identificador');
+      return sent.key.id;
+    },
+    readAttachment: async (sock, draft, message) => {
+      let data;
+      try { data = await cachedAlignmentMedia(sock, draft.id, message); }
+      catch (error) {
+        if ([404, 410].includes(error.output?.statusCode || error.status)) return '';
+        throw error;
+      }
+      if (!data) return '';
+      const groupName = await resolveGroupName(sock, draft.group);
+      return gemini.inspectAttachment({
+        mimeType: message.attachment.mimeType, fileName: message.attachment.fileName,
+        caption: message.text, data, groupName, tabTitle: draft.tabTitle
+      });
+    },
+    validate: async (sock, draft) => {
+      const [groupName, config, schema] = await Promise.all([
+        resolveGroupName(sock, draft.group),
+        getAlignmentConfig(),
+        history.getRecordSchema(sheets, spreadsheetId, draft.tabTitle)
+      ]);
+      return reviewAlignment({
+        draft, groupName, config, schema, gemini,
+        requiredFields: REQUIRED_ALIGNMENT_FIELDS,
+        resolve: data => history.resolveRecordTarget(sheets, spreadsheetId, data, flowRecordId(draft, data), draft.tabTitle)
+      });
+    },
+    write: (draft, data) => enqueueByGroup(sheetWriteQueues, draft.tabTitle, async () => {
+      const id = flowRecordId(draft, data);
+      const resolved = await history.resolveRecordTarget(sheets, spreadsheetId, data, id, draft.tabTitle);
+      if (!resolved.groupColumnAvailable) throw new Error('Coluna de grupo indisponível na aba selecionada');
+      if (!resolved.target) {
+        const validation = await gemini.validateAlignment({
+          category: draft.tabTitle, candidates: [data],
+          issues: ['O destino deixou de ser único na planilha. Peça embarcação, equipamento e data exata para localizar a linha.']
+        });
+        return { question: validation.question };
+      }
+      const confirmationId = crypto.createHash('sha256').update(JSON.stringify([id, data])).digest('hex').slice(0, 16);
+      const result = await history.recordHistory(sheets, spreadsheetId, {
+        ...data, groupJid: draft.group, approvedBy: draft.authorizedSender
+      }, id, { target: resolved.target, confirmationId });
+      if (!['appended', 'updated', 'unchanged'].includes(result.status) || !result.row) {
+        throw new Error(`Gravação pendente: ${result.status}`);
+      }
+      return result;
+    }),
+    onComplete: draft => {
+      for (const message of draft.messages.filter(item => item.attachment)) {
+        try { fs.unlinkSync(path.join(alignmentMediaDir, alignmentMediaKey(draft.id, message.id))); }
+        catch (error) { if (error.code !== 'ENOENT') console.warn('Falha ao liberar cópia do anexo:', error.code); }
+      }
+    },
+    onError: (error, phase) => console.error('Etapa do alinhamento em retentativa:', phase,
+      String(error.message || 'erro desconhecido').replace(/(?:[\w.+-]+@[\w.-]+|https?:\/\/\S+)/g, '[oculto]'))
   });
 }
 
@@ -488,13 +628,12 @@ if (geminiEnabled) {
     }
     return alignmentConfigPromise;
   };
-  alignmentConfigPromise = getAlignmentConfig();
   gemini = makeGeminiFunctions({
     apiKey: process.env.GEMINI_API_KEY,
     model: process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite',
     attachmentModel: process.env.GEMINI_ATTACHMENT_MODEL || 'gemini-4-hydrogen',
     config: getAlignmentConfig,
-    getRecordSchema: () => history.getRecordSchema(sheets, spreadsheetId),
+    getRecordSchema: tabTitle => history.getRecordSchema(sheets, spreadsheetId, tabTitle),
     getRecordTabs: () => history.listTabs(sheets, spreadsheetId),
     onExtract: (session, reason, extraction, transcript) => serializeConfirmations(session.group, async () => {
       const checkedRecords = verifyExtractions(extraction, transcript);
@@ -670,10 +809,309 @@ if (geminiEnabled) {
   });
 
   setInterval(() => {
+    if (alignmentFlow) return;
     alignmentTracker.tick().catch((error) => {
       console.error('Falha ao sincronizar sessões de alinhamento:', error.message);
     });
   }, 5 * 60 * 1000).unref();
+}
+
+const LEGACY_FIELD_LINES = [
+  ['vessel', 'Vessel'],
+  ['equipment', 'Equipamento'],
+  ['class', 'Equipment Class'],
+  ['maker', 'Maker'],
+  ['model', 'Model'],
+  ['stationary_class', 'Stationary Equipment Class'],
+  ['stationary_maker', 'Stationary Maker'],
+  ['stationary_model', 'Stationary Model'],
+  ['document', 'Document'],
+  ['date', 'Data'],
+  ['motivation', 'Motivação'],
+  ['executor', 'Executor'],
+  ['method', 'Método'],
+  ['axial_vertical', 'Axial Vertical'],
+  ['axial_horizontal', 'Axial Horizontal'],
+  ['radial_vertical', 'Radial Vertical'],
+  ['radial_horizontal', 'Radial Horizontal'],
+  ['coupling_gap', 'Coupling GAP'],
+  ['standard', 'Padrão'],
+  ['axial_tolerance', 'Axial tolerance'],
+  ['radial_tolerance', 'Radial tolerance'],
+  ['gap_tolerance', 'Coupling gap tolerance']
+];
+
+function splitLegacyMessageSummary(rawText = '') {
+  const marker = 'Conteúdo lido do anexo:';
+  const clean = String(rawText || '').replace(/^\[Grupo:[^\]]*\]\s*\n?/i, '');
+  const idx = clean.indexOf(marker);
+  if (idx === -1) return { text: clean.trim(), summary: undefined };
+  return {
+    text: clean.slice(0, idx).trim(),
+    summary: clean.slice(idx + marker.length).trim()
+  };
+}
+
+async function migrateLegacySessionsToFlow() {
+  if (!alignmentFlow || !alignmentTracker?.snapshot) return;
+  const snapshot = alignmentTracker.snapshot() || {};
+  for (const [group, session] of Object.entries(snapshot)) {
+    if (session?.activatedByMention && Array.isArray(session.messages) && session.messages.length) {
+      const flowMessages = session.messages.map((item, idx) => {
+        const { text, summary } = splitLegacyMessageSummary(item.text || item.originalText || '');
+        return {
+          id: item.id || `legacy-msg-${idx}`,
+          sender: item.sender || '',
+          timestamp: item.timestamp || session.startedAt || new Date().toISOString(),
+          text,
+          ...(summary !== undefined ? { summary } : {})
+        };
+      });
+      const authorizedSender = session.authorizedSender ||
+        session.messages.find(m => m.explicitMention && m.senderJid)?.senderJid ||
+        session.messages.at(-1)?.senderJid || '';
+      const id = 'legacy-session-' + crypto.createHash('sha256')
+        .update(`${group}|${session.startedAt || ''}`).digest('hex').slice(0, 18);
+      alignmentFlow.open({ id, group, authorizedSender, messages: flowMessages });
+    }
+    await alignmentTracker.clearGroup?.(group);
+  }
+}
+
+function migrateLegacyConfirmationToFlow(key, entry, responseMessageId = '') {
+  const proposal = entry.proposal || entry;
+  const data = { ...(proposal.data || {}), ...(entry.data || {}) };
+  const sessionId = entry.sessionId || crypto.createHash('sha256').update(key).digest('hex').slice(0, 24);
+  const draftId = `legacy-conf-${sessionId}`;
+  const existing = alignmentFlow.get?.(draftId);
+  if (existing && existing.phase !== 'done') {
+    confirmations.done(key, responseMessageId, 'superseded');
+    return existing;
+  }
+
+  const vesselCheck = confirmations.vesselCheck?.(entry.group, entry.sessionId);
+  if (vesselCheck?.[1]?.status === 'confirmed' && vesselCheck[1].confirmedVessel) {
+    data.vessel = vesselCheck[1].confirmedVessel;
+  }
+  const selection = confirmations.selection?.(entry.group, entry.sessionId);
+  const tabTitle = entry.tabTitle || proposal.tabTitle ||
+    (selection?.[1]?.status === 'selected' ? selection[1].tabTitle : '');
+
+  const lines = [];
+  for (const [fieldKey, label] of LEGACY_FIELD_LINES) {
+    const val = data[fieldKey];
+    if (history.isKnown(val) && foldText(val) !== 'usuario passou informacao divergente') {
+      lines.push(`${label}: ${val}`);
+    }
+  }
+  if (history.isKnown(data.observations)) lines.push(`Observações: ${data.observations}`);
+
+  const parsedContext = splitLegacyMessageSummary(proposal.contextText || '');
+  if ((!history.isKnown(data.vessel) || !history.isKnown(data.equipment)) && parsedContext.text) {
+    lines.unshift(parsedContext.text);
+  }
+
+  const conflicts = entry.conflicts || proposal.conflicts || [];
+  const conflictLines = conflicts.map(conflict => `DIVERGENCIA_MEDICAO: ${JSON.stringify(conflict)}`);
+  let summary = parsedContext.summary;
+  if (conflictLines.length) {
+    const eqHeader = history.isKnown(data.equipment || data.class)
+      ? `Equipamento: ${data.equipment || data.class}`
+      : '';
+    const extraBlock = [eqHeader, ...conflictLines].filter(Boolean).join('\n');
+    summary = [summary, extraBlock].filter(Boolean).join('\n');
+  }
+
+  const baseMessage = {
+    id: `legacy-seed-${sessionId}`,
+    sender: '',
+    timestamp: proposal.startedAt || new Date(entry.createdAt || Date.now()).toISOString(),
+    text: lines.join('\n') || 'Dados anteriores da coleta',
+    ...(summary !== undefined ? { summary } : {})
+  };
+
+  const entryIds = Array.isArray(entry.messageIds) && entry.messageIds.length
+    ? [...entry.messageIds]
+    : (entry.messageId ? [entry.messageId] : [`legacy-prompt-${sessionId}`]);
+
+  let phase = 'reply';
+  let tabs = tabTitle ? [tabTitle] : [];
+  let proposals = [];
+  let question = entry.text || '';
+
+  if (entry.kind === 'tab-selection') {
+    phase = 'category';
+    tabs = Array.isArray(entry.tabs) ? entry.tabs : [];
+  } else if (entry.kind === 'vessel-confirmation') {
+    phase = 'reply';
+    if (entry.suggestedVessel) {
+      proposals = [{
+        field: 'vessel',
+        label: 'Vessel',
+        proposed: entry.suggestedVessel,
+        original: entry.originalVessel || data.vessel || ''
+      }];
+      if (!question || !foldText(question).includes(foldText(entry.suggestedVessel))) {
+        question = `Confirma a embarcação ${entry.suggestedVessel}?`;
+      }
+    }
+  }
+
+  const draft = alignmentFlow.open({
+    id: draftId,
+    group: entry.group,
+    authorizedSender: entry.authorizedSender || proposal.authorizedSender || '',
+    messages: [baseMessage],
+    phase,
+    tabTitle: phase === 'category' ? '' : tabTitle,
+    tabs,
+    question,
+    proposals,
+    messageIds: entryIds,
+    promptAt: entry.createdAt || Date.now(),
+    legacySessionId: entry.sessionId || '',
+    legacyEquipmentKey: history.isKnown(data.equipment || data.class)
+      ? history.equipmentIdentity(data.equipment || data.class)
+      : ''
+  });
+  confirmations.done(key, responseMessageId, 'superseded');
+  return draft;
+}
+
+function findUnquotedLegacyConfirmation(group, cleanText) {
+  const vesselChecks = confirmations.openVesselChecks?.(group) || [];
+  if (vesselChecks.length === 1) {
+    const looksLikeVesselAnswer = isApproval(cleanText) ||
+      /^(?:[eé]|isso|exato|positivo|pode|n[aã]o|nao|manter|original)\b/i.test(cleanText) ||
+      parseCorrection(cleanText).some(c => c.key === 'vessel');
+    if (looksLikeVesselAnswer) return vesselChecks[0];
+  }
+  const index = tabChoiceIndex(cleanText);
+  const selections = index === null ? [] : (confirmations.openSelections?.(group) || []);
+  if (selections.length === 1) return selections[0];
+
+  const open = confirmations.latestOpen?.(group) || [];
+  if (open.length === 1) {
+    const corr = parseCorrection(cleanText, open[0].conflicts || [], open[0].data || {});
+    if (corr.length || corr.invalidFields?.length) {
+      return confirmations.lookup(group, open[0].messageId);
+    }
+  }
+  return null;
+}
+
+function retryAlignmentFlow(sock, group) {
+  return alignmentFlow?.run(sock, group).catch(error => {
+    console.error('Falha ao salvar andamento do alinhamento:', error.code || error.name);
+  });
+}
+
+async function handleAlignmentFlowMessage(sock, msg, { pendingOnly } = {}) {
+  const group = msg.key.remoteJid;
+  const messageId = msg.key.id;
+  if (hasSeen(group, messageId)) return;
+  const content = unwrapMessage(msg.message);
+  const context = messageContextInfo(content);
+  const rowId = content.listResponseMessage?.singleSelectReply?.selectedRowId;
+  let syntheticText = '';
+  let syntheticQuotedId = context.stanzaId;
+
+  if (rowId) {
+    const match = /^tab:([a-f0-9]{64}):(-?\d+)$/.exec(rowId);
+    const entry = match && confirmations.get(match[1]);
+    if (!entry || entry.group !== group) return;
+    if (!isAuthorizedForConfirmation(msg, entry)) {
+      await sock.sendMessage(group, { text: 'Você não está autorizado a responder a esta solicitação.', quoted: msg });
+      markSeen(group, messageId);
+      saveSeenIds();
+      return;
+    }
+    const migrated = migrateLegacyConfirmationToFlow(match[1], entry, messageId);
+    syntheticText = String(Number(match[2]) + 1);
+    syntheticQuotedId = migrated.messageIds?.at(-1) || syntheticQuotedId;
+  }
+
+  if (!syntheticText && !getMessageText(msg.message).trim() && !content.imageMessage && !content.documentMessage) return;
+  const rawMessage = flowMessage(msg);
+  const message = syntheticText ? { ...rawMessage, text: syntheticText } : rawMessage;
+  const mentioned = explicitlyMentionsBot(sock, content);
+  const sender = msg.key.participant || msg.key.participantAlt || '';
+  const formattedData = parseCorrection(message.text, [], { vessel: 'context' }).length > 0;
+  const openGroupDrafts = alignmentFlow.openInGroup?.(group) || [];
+  const requesterDrafts = openGroupDrafts.filter(d => jidDigits(sender) === jidDigits(d.authorizedSender));
+  const explicitNewPhrase = /\b(?:novo\s+alinhamento|outro\s+alinhamento|registrar\s+outro|favor\s+(?:notar|registrar|anotar)|segue\s+(?:relat[oó]rio|alinhamento))\b/i.test(message.text);
+  const hasReadableAttachmentAlready = requesterDrafts.length === 1 &&
+    requesterDrafts[0].messages.some(m => m.attachment) &&
+    !requesterDrafts[0].messages.some(m => m.summary === '');
+  const isNewAlignmentIntent = explicitNewPhrase || Boolean(message.attachment && hasReadableAttachmentAlready);
+
+  const routeWithFlow = (quotedIdOverride = syntheticQuotedId) => alignmentFlow.route({
+    group, quotedId: quotedIdOverride, text: message.text, message, mentioned, pendingOnly,
+    isSupplement: Boolean(message.attachment) || formattedData,
+    authorized: draft => isAuthorizedForConfirmation(msg, draft),
+    canAnswerUnquoted: draft => jidDigits(sender) === jidDigits(draft.authorizedSender) || formattedData,
+    isSameRequester: draft => jidDigits(sender) === jidDigits(draft.authorizedSender),
+    isNewAlignmentIntent
+  });
+
+  let answer = routeWithFlow();
+  if (!answer && !pendingOnly) {
+    const legacyHit = syntheticQuotedId
+      ? confirmations.lookup(group, syntheticQuotedId)
+      : (!mentioned && !openGroupDrafts.length ? findUnquotedLegacyConfirmation(group, message.text) : null);
+    if (legacyHit) {
+      const [legacyKey, legacyEntry] = legacyHit;
+      if (legacyEntry.status === 'answered') {
+        await sock.sendMessage(group, { text: 'Esta conferência anterior já foi concluída. Mencione o bot para iniciar um novo alinhamento.', quoted: msg });
+        markSeen(group, messageId);
+        saveSeenIds();
+        return;
+      }
+      if (legacyEntry.status === 'superseded') {
+        await sock.sendMessage(group, { text: 'Responda à última mensagem deste alinhamento. Esta versão anterior já foi substituída.', quoted: msg });
+        markSeen(group, messageId);
+        saveSeenIds();
+        return;
+      }
+      if (!isAuthorizedForConfirmation(msg, legacyEntry)) {
+        await sock.sendMessage(group, { text: 'Você não está autorizado a responder a esta solicitação.', quoted: msg });
+        markSeen(group, messageId);
+        saveSeenIds();
+        return;
+      }
+      const migrated = migrateLegacyConfirmationToFlow(legacyKey, legacyEntry, messageId);
+      answer = routeWithFlow(syntheticQuotedId || migrated.messageIds?.at(-1));
+    }
+  }
+
+  if (answer) {
+    if (typeof answer === 'string') await sock.sendMessage(group, { text: answer, quoted: msg });
+    if (answer.draftId && message.attachment) cachedAlignmentMedia(sock, answer.draftId, message).catch(() => {});
+    markSeen(group, messageId);
+    saveSeenIds();
+    void retryAlignmentFlow(sock, group);
+    return;
+  }
+  if (pendingOnly) return;
+  if (!mentioned) {
+    cacheBeforeMention(group, msg);
+    return;
+  }
+  const buffered = (preMentionMessages.get(group) || []).filter(item => Date.now() - item.time < GROUP_ARM_WINDOW_MS);
+  const quoted = buffered.find(item => item.msg.key.id === context.stanzaId);
+  const sameSender = buffered.filter(item => jidDigits(item.msg.key.participant || item.msg.key.participantAlt) === jidDigits(sender));
+  const directInput = message.attachment || /\S+:\s*\S/.test(message.text);
+  const previous = quoted ? [quoted] : directInput ? [] : sameSender.slice(-3);
+  const messages = [...previous.map(item => flowMessage(item.msg)), message];
+  const id = crypto.createHash('sha256').update(`${group}|${messageId}`).digest('hex').slice(0, 24);
+  alignmentFlow.open({ id, group, authorizedSender: sender, messages });
+  preMentionMessages.delete(group);
+  markSeen(group, messageId);
+  saveSeenIds();
+  void retryAlignmentFlow(sock, group);
+  for (const item of messages) {
+    if (item.attachment) cachedAlignmentMedia(sock, id, item).catch(() => {});
+  }
 }
 
 async function handleConfirmation(sock, msg, text, quotedId) {
@@ -1056,7 +1494,9 @@ async function handleMessage(sock, msg, options = {}) {
     return;
   }
   if (options.replay) return handleMessageInternal(sock, msg, options);
-  return serializeGroup(groupJid, () => handleMessageInternal(sock, msg, options));
+  return serializeGroup(groupJid, () => alignmentFlow
+    ? handleAlignmentFlowMessage(sock, msg, options)
+    : handleMessageInternal(sock, msg, options));
 }
 
 let reconnectTimer = null;
@@ -1066,7 +1506,11 @@ let shuttingDown = false;
 async function startBot() {
   if (shuttingDown) return;
   console.log(allowedGroupJids.size ? `Bot restrito a ${allowedGroupJids.size} grupo(s).` : 'Bot habilitado para todos os grupos.');
-  if (geminiEnabled) await getAlignmentConfig();
+  if (geminiEnabled && !alignmentFlow) {
+    alignmentFlow = configureAlignmentFlow(require('./gemini_conversation').fileStore);
+    await migrateLegacySessionsToFlow();
+    setInterval(() => retryAlignmentFlow(activeSock), 15_000).unref();
+  }
   const { state, saveCreds } = await useMultiFileAuthState(path.join(__dirname, 'auth_info_baileys'));
   let version;
   if (typeof fetchLatestWaWebVersion === 'function') {
@@ -1094,6 +1538,7 @@ async function startBot() {
     }
     if (connection === 'open') {
       reconnectAttempt = 0;
+      void retryAlignmentFlow(sock);
       console.log(geminiEnabled
         ? 'Coletor conectado; aguardando menção explícita em um grupo.'
         : 'Coletor conectado em modo silencioso.');
@@ -1124,12 +1569,14 @@ async function startBot() {
     const now = Date.now();
     for (const msg of messages) {
       if (!msg.message) continue;
+      let pendingOnly = false;
       if (type === 'append') {
         const tsMs = Number(msg.messageTimestamp) * 1000;
-        if (!Number.isFinite(tsMs) || now - tsMs > GROUP_ARM_WINDOW_MS) continue;
+        pendingOnly = !Number.isFinite(tsMs) || now - tsMs > GROUP_ARM_WINDOW_MS;
+        if (pendingOnly && !alignmentFlow) continue;
       }
       try {
-        await handleMessage(sock, msg);
+        await handleMessage(sock, msg, { pendingOnly });
       } catch (error) {
         console.error('Falha ao registrar mensagem:', error.message);
       }
@@ -1179,6 +1626,7 @@ async function shutdown(signal) {
   shuttingDown = true;
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   const pending = [
+    ...(alignmentFlow?.pending() || []),
     ...Array.from(groupMessageQueues.values()),
     ...Array.from(confirmationQueues.values())
   ];
